@@ -24,6 +24,7 @@ import instance_handler
 import macos_hosts
 import telemetry_block
 from views.progress import StepReporter
+from views.debloat_controller import DebloatController
 
 # Rough message counts per operation; see StepReporter for why they are
 # approximate and why the bar stops short of 100 until the work really ends.
@@ -34,6 +35,7 @@ _STEPS_HOSTS = 6
 class PrivacyController:
     def __init__(self, window):
         self._window = window
+        self.debloat = DebloatController(window)
 
     # --- shared -------------------------------------------------------------
 
@@ -61,7 +63,13 @@ class PrivacyController:
         w = self._window
         statuses = {uid: self._hosts_status(data)
                     for uid, data in w.instance_data.items()}
-        w.privacy_page.set_instances(statuses)
+        labels = {}
+        for uid, data in w.instance_data.items():
+            name = data.get("display_name")
+            labels[uid] = (f"{name} [{uid}]" if name and name != data.get("original_name")
+                           and name not in constants.GENERIC_DISPLAY_NAMES else uid)
+        w.privacy_page.set_instances(statuses, labels)
+        self.debloat.refresh()
 
         config_path = self._config_path()
         if not config_path:

@@ -1,0 +1,372 @@
+"""Qt controller integration, including real worker threads and no live emulator."""
+from __future__ import annotations
+
+import threading
+from dataclasses import replace
+
+import pytest
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QDialog, QFileDialog, QMessageBox
+
+from debloat.engine import Engine, Instance, Item, Plan
+from debloat.journal import Journal, Step
+from debloat.model import ESSENTIAL, FOLDERS
+from debloat.profiles import Profile, ProfileStore
+from views import debloat_controller as controller
+from views.debloat_dialogs import ProfileEditor, ReviewDialog
+from views.main_window import MainWindow
+from views.privacy_page import PrivacyPage
+
+from .test_debloat_engine import FakePlatform, _needs_preparation
+
+
+@pytest.fixture
+def subject(qtbot, tmp_path, monkeypatch):
+    monkeypatch.setattr(MainWindow, "initialize_paths_and_instances", lambda self: None)
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.status_refresh_timer.stop()
+    page = window.privacy_page
+    window.pages.setCurrentWidget(page)
+    window.nav_rail._buttons["privacy"].setChecked(True)
+    window.instance_data = {key: {"original_name": key, "display_name": f"My {key}",
+                                  "config_path": "", "data_path": "fixture"}
+                            for key in ("Work", "Games")}
+    monkeypatch.setattr(window.privacy_controller, "_hosts_status", lambda record: None)
+    monkeypatch.setattr(window, "update_instance_statuses", lambda **kwargs: None)
+    manager = window.privacy_controller.debloat
+    manager.base = tmp_path
+    manager.store = ProfileStore(tmp_path / "profiles")
+    manager._loaded = False
+    platform = FakePlatform("Work", "Games")
+    manager._engine = Engine(platform, Journal(tmp_path / "records"))
+    window.privacy_controller.refresh_statuses()
+    reports = []
+    monkeypatch.setattr(controller, "show_report", lambda parent, report: reports.append(report))
+    window.show()
+    return window, manager, platform, reports
+
+
+def test_selection_is_independent_from_tracker_and_refresh_never_widens(qtbot):
+    page = PrivacyPage()
+    qtbot.addWidget(page)
+    page.set_instances({"A": None, "B": None})
+    section = page.debloat
+    assert not section.preview.isEnabled()
+    section.select_all.click()
+    assert set(section.selected()) == {"A", "B"}
+    assert section.preview.isEnabled()
+    assert page.selected_instance_id() is None
+    page._radios["A"].setChecked(True)
+    page.set_instances({"B": None, "C": None})
+    assert section.selected() == ("B",)
+    assert not section.select_all.isChecked()
+    assert page.selected_instance_id() is None
+    page.set_busy(True)
+    assert not section.preview.isEnabled()
+    assert not section.customize.isEnabled()
+    page.set_busy(False)
+    section.instances.setCurrentRow(0)
+    qtbot.keyClick(section.instances, Qt.Key_Space)
+    assert not section.selected()
+    assert not section.restore.isEnabled()
+
+
+def test_all_presets_and_profile_editor(qtbot, subject):
+    window, manager, _, _ = subject
+    section = manager.section
+    assert [section.profiles.itemText(i) for i in range(4)] == [
+        "Essential Debloat", "Extended Debloat", "Advanced", "Custom…"]
+    assert section.home_row.isHidden()
+    section.profiles.setCurrentIndex(1)
+    assert section.profile() == Profile.extended()
+    assert not section.home_row.isHidden()
+    section.set_local_apk("launcher.apk")
+    assert section.local_apk() == "launcher.apk"
+    section.profiles.setCurrentIndex(0)
+    assert section.local_apk() == ""
+    edit = ProfileEditor(window, Profile())
+    qtbot.addWidget(edit)
+    edit.choices[ESSENTIAL[0]][1].setCurrentIndex(1)
+    edit.choices[ESSENTIAL[1]][1].setCurrentIndex(3)
+    edit.choices["gg.now.accounts"][1].setCurrentIndex(2)
+    edit.folders[FOLDERS[0]].setChecked(False)
+    edit.operations["apk"].setChecked(False)
+    edit.operations["data"].setChecked(True)
+    edit.restrict.setChecked(True)
+    assert "Everyone" in edit.warning.text()
+    edit.finish(True)
+    assert not edit.error.isHidden()
+    edit.name.setText("Games")
+    edit.finish(True)
+    assert edit.result() == QDialog.Accepted
+    assert edit.value.data and edit.value.restrict and not edit.value.apk
+    assert ESSENTIAL[0] not in edit.value.selected
+    assert ESSENTIAL[1] not in edit.value.selected
+    assert "gg.now.accounts" in edit.value.selected
+    assert FOLDERS[0] not in edit.value.folders
+
+
+def test_profile_editor_shows_effective_policy_and_remembers_the_checkbox(qtbot):
+    original = replace(Profile(), allowlist=ESSENTIAL[:1])
+    editor = ProfileEditor(None, original)
+    qtbot.addWidget(editor)
+    row, policy = editor.choices[ESSENTIAL[0]]
+    assert row.checkState(0) == Qt.Unchecked
+    assert not row.flags() & Qt.ItemIsUserCheckable
+    policy.setCurrentIndex(0)
+    assert row.checkState(0) == Qt.Checked and row.flags() & Qt.ItemIsUserCheckable
+    row.setCheckState(0, Qt.Unchecked)
+    policy.setCurrentIndex(2)
+    assert row.checkState(0) == Qt.Checked and not row.flags() & Qt.ItemIsUserCheckable
+    editor.finish(False)
+    assert ESSENTIAL[0] in editor.value.selected
+    assert ESSENTIAL[0] not in editor.value.packages
+
+
+def test_profile_export_import_and_save_are_choice_only(subject, monkeypatch, tmp_path):
+    _, manager, platform, _ = subject
+    path = tmp_path / "choices.json"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(path), ""))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a: (str(path), ""))
+    manager.export_profile()
+    assert Profile.read(path) == Profile()
+
+    def accept(editor):
+        editor.name.setText("Backup")
+        editor.finish(True)
+        return editor.result()
+
+    monkeypatch.setattr(ProfileEditor, "exec_", accept)
+    manager.import_profile()
+    assert manager.section.profile() == replace(Profile(), name="Backup")
+    assert manager.store.all() == [manager.section.profile()]
+    before = manager.section.profile()
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.No)
+    manager.edit(True)
+    assert manager.section.profile() == before
+    path.write_text('{"command":"run"}', encoding="utf-8")
+    manager.import_profile()
+    assert "unexpected" in manager.section.status.text()
+    assert not platform.events
+
+
+def test_large_controls_reflow_and_keyboard_selection(qtbot):
+    page = PrivacyPage()
+    qtbot.addWidget(page)
+    page.set_instances({"A": None, "B": None}, {"A": "Games <A>", "B": "Work"})
+    # Offscreen Qt can use very wide fallback fonts. Keep the original group
+    # titles visible, then make the new controls too wide to fit on one line.
+    width = max(580, page.scroll.widget().minimumSizeHint().width() + 64)
+    page.resize(width, 320)
+    page.show()
+    section = page.debloat
+    section.instances.setCurrentRow(0)
+    section.instances.setFocus()
+    qtbot.keyClick(section.instances, Qt.Key_Space)
+    assert section.selected() == ("A",)
+    assert "&lt;A&gt;" in section.instances.item(0).toolTip()
+    section.profiles.setMinimumWidth(width // 2)
+    section.customize.setMinimumWidth(width // 3)
+    section.manage.setMinimumWidth(width // 4)
+    section.instances.setStyleSheet("QListWidget::item { padding: 12px; }")
+    qtbot.waitUntil(lambda: section.customize.y() > section.profiles.y() + section.profiles.height())
+    qtbot.waitUntil(lambda: section.instances.height() >= 2 * section.instances.sizeHintForRow(0))
+    assert section.manage.geometry().right() < section.width()
+    qtbot.waitUntil(lambda: page.scroll.horizontalScrollBar().maximum() == 0)
+    assert page.scroll.verticalScrollBar().maximum() > 0
+    section.select_all.click()
+    assert section.selected() == ("A", "B")
+
+
+def test_review_is_safe_by_default_and_shows_consequences(qtbot):
+    home = Step.create("home", "Test", {"source": "local"}, "Signer hash 123\nsource.apk")
+    folder = Step.create("folder", "Flyers", {}, "Empty Flyers")
+    item = Item(Instance("Work", "<b>Work</b>", "id"), (home, folder))
+    plan = Plan((item,), Profile(restrict=True))
+    dialog = ReviewDialog(None, plan)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    assert "<b>Work</b>" in dialog.content.toPlainText()
+    assert "Signer hash 123" in dialog.content.toPlainText()
+    assert not dialog.confirm.isEnabled()
+    assert dialog.trust.isVisible()
+    dialog.trust.click()
+    assert dialog.confirm.isEnabled()
+    assert not dialog.confirm.isDefault()
+    qtbot.keyClick(dialog, Qt.Key_Escape)
+    assert dialog.result() == QDialog.Rejected
+
+
+def test_preview_and_decline_have_no_effect_and_run_off_ui_thread(subject, qtbot, monkeypatch):
+    window, manager, platform, reports = subject
+    section = manager.section
+    section.select(("Work",))
+    threads = []
+    seen = []
+    main_thread = threading.get_ident()
+    original = manager._engine.preview
+
+    def preview(*args):
+        threads.append(threading.get_ident())
+        return original(*args)
+
+    def reject(dialog):
+        assert threading.get_ident() == main_thread
+        assert window._op_thread is None
+        seen.append(dialog.content.toPlainText())
+        return QDialog.Rejected
+
+    monkeypatch.setattr(manager._engine, "preview", preview)
+    monkeypatch.setattr(ReviewDialog, "exec_", reject)
+    section.preview.click()
+    assert not section.preview.isEnabled()
+    qtbot.waitUntil(lambda: bool(seen), timeout=8000)
+    assert threads and main_thread not in threads
+    assert ESSENTIAL[0] in seen[0]
+    assert not platform.events and not reports
+    assert not manager._engine.journal.directory.exists()
+
+
+def test_apply_partial_retry_and_restore_through_real_window(subject, qtbot, monkeypatch):
+    window, manager, platform, reports = subject
+    section = manager.section
+    section.select_all.click()
+    platform.sessions["Games"].fail_check = "Root unavailable"
+    monkeypatch.setattr(ReviewDialog, "exec_", lambda dialog: QDialog.Accepted)
+    section.preview.click()
+    qtbot.waitUntil(lambda: len(reports) == 1, timeout=10000)
+    assert reports[0].retry == ("Games",)
+    assert section.retry.isEnabled()
+    prior = list(platform.sessions["Work"].changes)
+    assert prior and not platform.sessions["Games"].changes
+    platform.sessions["Games"].fail_check = ""
+    section.retry.click()
+    qtbot.waitUntil(lambda: len(reports) == 2, timeout=10000)
+    assert section.selected() == ("Games",)
+    assert reports[1].complete and section.retry.isHidden()
+    assert platform.events.count(("Work", "apply", ESSENTIAL[0])) == 1
+    section.restore.click()
+    qtbot.waitUntil(lambda: len(reports) == 3, timeout=10000)
+    assert not platform.sessions["Games"].changes
+    assert set(prior) == platform.sessions["Work"].changes
+    assert window._op_thread is None
+
+
+def test_cancel_after_preparation_rolls_back_only_temporary_work(subject, qtbot, monkeypatch):
+    _, manager, platform, reports = subject
+    work = platform.sessions["Work"]
+    ready = work.checks
+    _needs_preparation(work, "Work")
+    original = work.apply
+
+    def prepare(*args, **kwargs):
+        work.checks = ready
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(work, "apply", prepare)
+    decisions = iter([QDialog.Accepted, QDialog.Rejected])
+    monkeypatch.setattr(ReviewDialog, "exec_", lambda dialog: next(decisions))
+    manager.section.select(("Work",))
+    manager.section.preview.click()
+    qtbot.waitUntil(lambda: bool(reports), timeout=10000)
+    assert reports[0].complete and reports[0].results[0].status == "Restored"
+    assert not work.changes
+    assert platform.events == [("Work", "apply", "Temporary ADB"), ("Work", "undo", "Temporary ADB")]
+
+
+def test_blocked_post_preparation_check_remains_visible_after_settings_recovery(
+        subject, qtbot, monkeypatch):
+    _, manager, platform, reports = subject
+    work = platform.sessions["Work"]
+    _needs_preparation(work, "Work")
+    original = work.apply
+
+    def prepare(*args, **kwargs):
+        work.fail_check = "Android connection lost"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(work, "apply", prepare)
+    decisions = iter([QDialog.Accepted, QDialog.Rejected])
+    monkeypatch.setattr(ReviewDialog, "exec_", lambda dialog: next(decisions))
+    manager.section.select(("Work",))
+    manager.section.preview.click()
+    qtbot.waitUntil(lambda: bool(reports), timeout=10000)
+    row, = reports[0].results
+    assert row.status == "Blocked" and reports[0].retry == ("Work",)
+    assert "Android connection lost" in row.messages
+    assert "restored and verified" in row.messages[-1]
+    assert not work.changes
+
+
+def test_changed_selection_after_preparation_cancels_before_reinspection(subject, qtbot, monkeypatch):
+    _, manager, platform, reports = subject
+    work = platform.sessions["Work"]
+    _needs_preparation(work, "Work")
+    assert manager._engine.execute(manager._engine.preview(("Work",), Profile())).prepared
+    monkeypatch.setattr(ReviewDialog, "exec_", lambda dialog: pytest.fail("stale confirmation"))
+    manager.section.select(("Games",))
+    manager.preview(prepared=("Work",))
+    qtbot.waitUntil(lambda: bool(reports), timeout=10000)
+    assert not work.changes and reports[0].retry == ("Work",)
+    assert "selection changed" in reports[0].results[0].messages[0]
+    assert manager.section.selected() == ("Games",)
+    assert all(key == "Work" for key, _, _ in platform.events)
+
+
+def test_review_explains_temporary_settings_even_when_no_files_need_recovery(subject, qtbot):
+    _, manager, platform, _ = subject
+    keys = ("Work", "Games")
+    for key in keys:
+        _needs_preparation(platform.sessions[key], *keys)
+    assert manager._engine.execute(manager._engine.preview(keys, Profile())).prepared == keys
+    review = ReviewDialog(None, manager._engine.preview(keys, None))
+    qtbot.addWidget(review)
+    content = review.content.toPlainText()
+    assert "Temporary settings" in content and "Games" in content and "Work" in content
+    assert review.confirm.isEnabled() and review.confirm.text() == "Restore backup"
+    assert manager._engine.cancel_preparation(keys).complete
+
+
+def test_retry_failed_restore_never_turns_into_cleanup(subject, qtbot, monkeypatch):
+    _, manager, platform, reports = subject
+    section = manager.section
+    section.select(("Work",))
+    monkeypatch.setattr(ReviewDialog, "exec_", lambda dialog: QDialog.Accepted)
+    section.preview.click()
+    qtbot.waitUntil(lambda: len(reports) == 1, timeout=10000)
+    work = platform.sessions["Work"]
+    assert work.changes
+    work.restore_error = True
+    section.restore.click()
+    qtbot.waitUntil(lambda: len(reports) == 2, timeout=10000)
+    assert reports[-1].retry == ("Work",)
+    work.restore_error = False
+    section.retry.click()
+    qtbot.waitUntil(lambda: len(reports) == 3, timeout=10000)
+    assert reports[-1].results[0].status == "Restored"
+    assert not work.changes
+    assert platform.events.count(("Work", "apply", ESSENTIAL[0])) == 1
+
+
+def test_cancel_after_mixed_preparation_keeps_other_outcomes(subject, qtbot, monkeypatch):
+    _, manager, platform, reports = subject
+    work = platform.sessions["Work"]
+    ready = work.checks
+    _needs_preparation(work, "Work")
+    original = work.apply
+
+    def prepare(*args, **kwargs):
+        work.checks = ready
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(work, "apply", prepare)
+    decisions = iter([QDialog.Accepted, QDialog.Rejected])
+    monkeypatch.setattr(ReviewDialog, "exec_", lambda dialog: next(decisions))
+    manager.section.select_all.click()
+    manager.section.preview.click()
+    qtbot.waitUntil(lambda: bool(reports), timeout=10000)
+    assert {row.key: row.status for row in reports[0].results} == {
+        "Work": "Restored", "Games": "Completed"}
+    assert not work.changes
+    assert platform.sessions["Games"].changes

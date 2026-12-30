@@ -72,8 +72,11 @@ class _OpWorker(QObject):
     @pyqtSlot()
     def run(self):
         try:
-            summary = self._job(self.progress.emit)
-            self.done.emit(True, summary)
+            result = self._job(self.progress.emit)
+            if isinstance(result, tuple):
+                self.done.emit(*result)
+            else:
+                self.done.emit(True, result)
         except Exception as exc:  # noqa: BLE001
             logger.exception("Background operation failed")
             self.done.emit(False, str(exc))
@@ -762,10 +765,11 @@ class MainWindow(QWidget):
         if busy:
             self.status_refresh_timer.stop()
 
-    def _run_async(self, job, start_text):
+    def _run_async(self, job, start_text, *, on_finished=None):
         if getattr(self, "_op_thread", None) is not None:
             QMessageBox.information(self, "Busy", "An operation is already running.")
             return
+        self._async_completion = on_finished
         self._set_busy(True)
         self.progress_bar.start(start_text)
         logger.info("==== %s ====", start_text)
@@ -835,6 +839,12 @@ class MainWindow(QWidget):
             self._op_thread.deleteLater()
         self._op_worker = None
         self._op_thread = None
+        # Result dialogs may queue another phase. Release the previous thread
+        # before opening them, on the GUI thread and after the status refresh.
+        completion = getattr(self, "_async_completion", None)
+        self._async_completion = None
+        if completion is not None:
+            completion()
 
     def _install_dirs_or_warn(self):
         if not admin.is_admin():

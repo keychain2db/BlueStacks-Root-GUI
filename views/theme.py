@@ -96,7 +96,31 @@ QLabel#RootOn { color: #6ccb5f; font-weight: 600; padding: 2px 0; }
 QLabel#RootOff, QLabel#RwState { color: rgba(255,255,255,0.55); padding: 2px 0; }
 """
 
-_THEMES = {LIGHT: _LIGHT_QSS, DARK: _DARK_QSS}
+_DEBLOAT_QSS = """
+QLabel#DebloatHeading { font-size: 15px; font-weight: 600; }
+QPushButton#DebloatPrimary:enabled {
+    background-color: %(primary)s;
+    color: %(on_primary)s;
+    border: 1px solid %(primary)s;
+}
+QPushButton#DebloatPrimary:hover:enabled { background-color: %(hover)s; }
+QGroupBox#DebloatSection QListWidget::item { padding: 3px; }
+QGroupBox#DebloatSection QListWidget::indicator:unchecked,
+QGroupBox#DebloatSection QCheckBox::indicator:unchecked,
+QDialog#DebloatEditor QTreeWidget::indicator:unchecked,
+QDialog#DebloatEditor QCheckBox::indicator:unchecked {
+    border: 1px solid %(primary)s;
+    border-radius: 2px;
+}
+QGroupBox#DebloatSection QComboBox { padding: 4px; }
+QGroupBox#DebloatSection QPushButton:focus { border: 2px solid %(primary)s; }
+QPushButton#DebloatPrimary:focus { border: 2px solid %(on_primary)s; }
+"""
+
+_THEMES = {
+    LIGHT: _LIGHT_QSS + _DEBLOAT_QSS % dict(primary="#005fb8", on_primary="#ffffff", hover="#004c95"),
+    DARK: _DARK_QSS + _DEBLOAT_QSS % dict(primary="#60cdff", on_primary="#0a0a0a", hover="#95dfff"),
+}
 
 # Colours for the macOS-only rules, matching each theme's existing buttons.
 _MACOS_COLOURS = {

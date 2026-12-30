@@ -1,7 +1,9 @@
-"""Privacy page: two independent controls, deliberately kept apart because they
-have very different reach.
+"""Privacy controls with distinct installation and instance scopes.
 
-**BlueStacks ads & telemetry** (top, global) flips BlueStacks' own switches in
+**Debloating** reviews optional apps, data and promotional folders across an
+explicit selection. Its independent engine owns safety and recovery.
+
+**BlueStacks ads & telemetry** (global) flips BlueStacks' own switches in
 ``bluestacks.conf``.  This is the one that actually stops the ads: they are
 served by ``HD-Player.exe`` on Windows, and a live capture measured the player's
 ad/tracker endpoints going 40 -> 0 with these switches off.  It applies to every
@@ -14,11 +16,13 @@ guest at all.  It also modifies the system image, so it needs the engine patch.
 """
 from __future__ import annotations
 
-from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtCore import QEvent, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QRadioButton, QButtonGroup,
-    QPushButton, QGroupBox, QCheckBox,
+    QPushButton, QGroupBox, QCheckBox, QScrollArea, QFrame,
 )
+
+from views.debloat_section import DebloatSection
 
 
 class PrivacyPage(QWidget):
@@ -36,7 +40,20 @@ class PrivacyPage(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.scroll = QScrollArea()
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        content = QWidget()
+        self.scroll.setWidget(content)
+        outer.addWidget(self.scroll)
+        layout = QVBoxLayout(content)
+        layout.setSpacing(12)
+
+        self.debloat = DebloatSection()
+        layout.addWidget(self.debloat)
 
         # --- global: BlueStacks' own ad/telemetry switches -------------------
         ads_box = QGroupBox("BlueStacks ads && telemetry (all instances)")
@@ -115,7 +132,15 @@ class PrivacyPage(QWidget):
         self._ads_total = 0
         self._busy = False
         self._emit_lock = True
+        self.scroll.viewport().installEventFilter(self)
+        content.installEventFilter(self)
         self._update()
+
+    def eventFilter(self, widget, event):
+        if event.type() in (QEvent.Resize, QEvent.LayoutRequest):
+            margins = self.scroll.widget().layout().contentsMargins()
+            self.debloat.fit_controls(self.scroll.viewport().width() - margins.left() - margins.right())
+        return super().eventFilter(widget, event)
 
     # --- global ad settings --------------------------------------------------
 
@@ -178,6 +203,7 @@ class PrivacyPage(QWidget):
 
     def set_busy(self, busy: bool) -> None:
         self._busy = busy
+        self.debloat.set_busy(busy)
         self._update()
 
     def _clear_radios(self) -> None:
@@ -190,10 +216,11 @@ class PrivacyPage(QWidget):
             if item and item.widget():
                 item.widget().deleteLater()
 
-    def set_instances(self, statuses: dict) -> None:
+    def set_instances(self, statuses: dict, labels=None) -> None:
         """``statuses`` maps unique_id -> telemetry_block.status() dict (or None
         if not blocked). Preserves selection if still present."""
         previous = self.selected_instance_id()
+        self.debloat.set_instances(labels if labels is not None else {uid: uid for uid in statuses})
         self._clear_radios()
         self._statuses = dict(statuses)
         for uid in sorted(statuses):
