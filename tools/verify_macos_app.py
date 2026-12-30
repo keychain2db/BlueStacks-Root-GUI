@@ -108,6 +108,28 @@ def _native_checks(root: Path, executable: Path, frameworks: Path) -> None:
         _run([str(path), "-V"], f"bundled {name} check")
 
 
+def _verify_packaged_tls(executable: Path) -> None:
+    try:
+        with tempfile.TemporaryDirectory(prefix="bsrootgui-tls-check-") as temporary:
+            base = Path(temporary)
+            home, tmp = base / "home", base / "tmp"
+            home.mkdir()
+            tmp.mkdir()
+            env = {
+                "HOME": str(home), "TMPDIR": str(tmp), "TMP": str(tmp), "TEMP": str(tmp),
+                "QT_QPA_PLATFORM": "offscreen", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            }
+            result = subprocess.run(
+                [str(executable), "--verify-packaged-tls"], cwd=str(base), env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=15, check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VerifyError("The packaged TLS diagnostic could not complete.") from exc
+    if result.returncode:
+        raise VerifyError("The packaged TLS diagnostic failed.")
+
+
 def _read_log(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="replace")
@@ -206,9 +228,8 @@ def verify(app_path: str) -> None:
     missing = {"ssl", "urllib.request", "debloat.fdroid", "pgpy", "cryptography"} - modules
     if missing:
         raise VerifyError("The frozen Python archive is missing required TLS or F-Droid modules.")
-    # The frozen default SSL root-store behavior is host-dependent and is not
-    # proven by the presence of _ssl or these modules; this check makes no such claim.
     _native_checks(root, executable, frameworks)
+    _verify_packaged_tls(executable)
     _launch_smoke(executable)
 
 

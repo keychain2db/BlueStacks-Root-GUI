@@ -24,6 +24,10 @@ STAGE="build/e2fsprogs-macos"
 
 rm -rf "$STAGE" build/BlueStacksRootGUI dist/BlueStacksRootGUI.app dist/BlueStacksRootGUI-macOS.zip
 mkdir -p "$STAGE"
+TLS_STAGE="$(mktemp -d build/macos-tls.XXXXXX)"
+TLS_DOWNLOAD="$TLS_STAGE/download"
+TLS_TRUST="$TLS_STAGE/trust"
+mkdir -p "$TLS_DOWNLOAD" "$TLS_TRUST"
 
 # Non-system libraries a Mach-O file links against (anything outside /usr/lib
 # and /System, which every Mac already has).
@@ -61,13 +65,54 @@ for f in "$STAGE"/*; do
 done
 "$STAGE/debugfs" -V >/dev/null 2>&1 || { echo "Relocated debugfs does not run" >&2; exit 1; }
 
+# Pin and bundle Certifi roots without installing Certifi into the app. The
+# runtime hook preserves explicit SSL_CERT_FILE / SSL_CERT_DIR preferences.
+"$PYTHON" -m pip download -q --disable-pip-version-check --no-cache-dir \
+    --only-binary=:all: --no-deps --index-url https://pypi.org/simple \
+    --dest "$TLS_DOWNLOAD" certifi==2026.11.20
+"$PYTHON" - "$TLS_DOWNLOAD" "$TLS_TRUST" <<'PY'
+import hashlib
+import io
+import sys
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile
+
+download, trust = map(Path, sys.argv[1:])
+wheel = download / "certifi-2026.11.20-py3-none-any.whl"
+expected_wheel = "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f"
+expected_files = {
+    "certifi/cacert.pem": ("cacert.pem", "bb92c6ac31c92f4f553bffd6bf093db02c858c23e111b0b4df9bafa3fdbe00d1"),
+    "certifi-2026.11.20.dist-info/licenses/LICENSE": ("LICENSE", "e93716da6b9c0d5a4a1df60fe695b370f0695603d21f6f83f053e42cfc10caf7"),
+}
+try:
+    wheel_bytes = wheel.read_bytes()
+except OSError:
+    raise SystemExit("Pinned Certifi wheel is unavailable.")
+digest = hashlib.sha256(wheel_bytes).hexdigest()
+if digest != expected_wheel:
+    raise SystemExit("Certifi wheel SHA-256 did not match the pinned artifact.")
+try:
+    with ZipFile(io.BytesIO(wheel_bytes)) as archive:
+        payloads = {target: archive.read(member) for member, (target, _) in expected_files.items()}
+except (OSError, KeyError, BadZipFile):
+    raise SystemExit("Pinned Certifi wheel is missing expected trust material.")
+for member, (target, expected_hash) in expected_files.items():
+    if hashlib.sha256(payloads[target]).hexdigest() != expected_hash:
+        raise SystemExit("Pinned Certifi trust material failed its SHA-256 check.")
+for target, payload in payloads.items():
+    (trust / target).write_bytes(payload)
+PY
+
 # The --add-data destination must match macos_root._bundled_e2fs_dir().
 "$PYTHON" -m PyInstaller --noconfirm --windowed \
     --name BlueStacksRootGUI \
     --icon favicon.ico \
     --osx-bundle-identifier com.robthepcguy.bluestacksrootgui \
+    --runtime-hook tools/macos_tls.py \
     --add-data "favicon.ico:." \
     --add-data "build/e2fsprogs-macos:tools/e2fsprogs-macos" \
+    --add-data "$TLS_TRUST/cacert.pem:macos_tls_trust" \
+    --add-data "$TLS_TRUST/LICENSE:macos_tls_trust" \
     main.py
 
 # Smoke-test the tools where the finished app will look for them. A mismatch
@@ -77,6 +122,13 @@ BUNDLED="dist/BlueStacksRootGUI.app/Contents/Frameworks/tools/e2fsprogs-macos"
 for tool in debugfs e2fsck; do
     "$BUNDLED/$tool" -V >/dev/null 2>&1 || { echo "Bundled $tool missing or broken in $BUNDLED" >&2; exit 1; }
 done
+TLS_BUNDLED="dist/BlueStacksRootGUI.app/Contents/Resources/macos_tls_trust"
+[ -s "$TLS_BUNDLED/cacert.pem" ] && [ -s "$TLS_BUNDLED/LICENSE" ] \
+    || { echo "Bundled HTTPS trust material is missing" >&2; exit 1; }
+[ "$(shasum -a 256 "$TLS_BUNDLED/cacert.pem" | awk '{print $1}')" = "bb92c6ac31c92f4f553bffd6bf093db02c858c23e111b0b4df9bafa3fdbe00d1" ] \
+    || { echo "Packaged HTTPS trust store failed its SHA-256 check" >&2; exit 1; }
+[ "$(shasum -a 256 "$TLS_BUNDLED/LICENSE" | awk '{print $1}')" = "e93716da6b9c0d5a4a1df60fe695b370f0695603d21f6f83f053e42cfc10caf7" ] \
+    || { echo "Packaged Certifi license failed its SHA-256 check" >&2; exit 1; }
 grep -q '"tools", "e2fsprogs-macos"' macos_root.py \
     || { echo "macos_root._bundled_e2fs_dir() no longer points at tools/e2fsprogs-macos" >&2; exit 1; }
 

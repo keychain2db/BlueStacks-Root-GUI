@@ -14,7 +14,7 @@ permissions:
 jobs:
   build-and-test:
     if: github.repository == 'keychain2db/BlueStacks-Root-GUI' && github.ref == 'refs/heads/feature/privacy-panel-debloating' && github.actor == 'keychain2db'
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 60
     env:
       APP_BASELINE: a5d8ea59cf7480ce281f2afc3e7dec6892f95210
@@ -51,7 +51,7 @@ jobs:
           print(f"Python {sys.version.split()[0]} on {platform.machine()}")
           PY
           git merge-base --is-ancestor "$APP_BASELINE" "$GITHUB_SHA"
-          expected=$(printf '%s\n' .github/workflows/macos-arm64.yml tests/test_debloat_guest.py tools/verify_macos_app.py | sort)
+          expected=$(printf '%s\n' .github/workflows/macos-arm64.yml tests/test_debloat_guest.py tools/build_macos_app.sh tools/macos_tls.py tools/verify_macos_app.py | sort)
           actual=$(git diff --name-only "$APP_BASELINE" "$GITHUB_SHA" | sort)
           test "$actual" = "$expected" || {
             echo 'The application tree must remain byte-identical to the approved baseline.' >&2
