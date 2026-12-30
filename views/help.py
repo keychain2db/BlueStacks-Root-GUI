@@ -124,6 +124,23 @@ instance's Download folder so you can flash it from the Kyubi app.</p>
 """
 
 _PRIVACY = """
+<h3>Debloating</h3>
+<p>Tick the instances you want and choose <b>Preview cleanup</b>. Essential
+checks promotions and ads. Extended also checks optional apps, including Home,
+accounts and billing. Protected or unverified apps are skipped. <b>Customize</b>
+lets you keep individual packages, change folder targets, or select app data
+and write restrictions. Use <b>Profiles</b> to save, import or export choices.</p>
+<p>Preview leaves files and settings alone. If a player needs preparation,
+review that first, then check the exact files. A shared setting requires
+every affected instance to be selected. Keep the config unlocked only when
+a reviewed setting change is needed. The tool restores temporary settings.</p>
+<p>Removing Home requires a working replacement. Choose an installed Home in
+Android or use <b>Get KISS</b> or <b>Local APK</b>. Check the signer and
+confirm your selection in Android. Cleanup stops if the new Home does not open.</p>
+<p>App data can include saves and accounts. Write restrictions can block updates.
+Backups remain on the same storage. Close the player and use <b>Restore backup</b>
+to review recovery, including after an interruption. Conflicting files are kept.
+If Android still lists an app after its files are moved, the result is incomplete.</p>
 <h3>BlueStacks ads &amp; telemetry</h3>
 <p>Turns off BlueStacks' own ads, promos and stats uploads, for every instance.
 Every original setting is recorded, so <b>Restore BlueStacks defaults</b> puts

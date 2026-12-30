@@ -23,7 +23,11 @@ from PyQt5.QtWidgets import QApplication
 app = QApplication(sys.argv)
 
 import constants
+from debloat.engine import Instance, Item, Plan
+from debloat.journal import Step
+from debloat.profiles import Profile
 from views import theme
+from views.debloat_dialogs import ProfileEditor, ReviewDialog
 from views.main_window import MainWindow
 from PyQt5.QtTest import QTest
 
@@ -118,12 +122,44 @@ next(iter(w.modules_page._radios.values())).setChecked(True)
 w.modules_page.set_zip_path(r"C:\Users\you\Downloads\my-module.zip")
 shoot(w, "modules.png")
 
-# 7. Privacy: ads on, one instance picked for the guest block.
+# 7. Privacy uses independent selections for cleanup and the existing tracker block.
 goto(w, "privacy")
-w.privacy_page.set_ad_status(None, total_switches=27)
-w.privacy_page.set_instances({T13: None, P9: None})
-w.privacy_page._radios[T13].setChecked(True)
+w.resize(850, 704)
+page = w.privacy_page
+page.set_ad_status(None, total_switches=27)
+page.set_instances({T13: None, P9: None}, {T13: f"Games [{T13}]", P9: f"Work [{P9}]"})
+page.debloat.select((T13,))
+page._radios[P9].setChecked(True)
 shoot(w, "privacy.png")
+editor = ProfileEditor(w, Profile.extended(), save_as=True)
+editor.name.setText("Games")
+editor.name.deselect()
+editor.choices["com.bluestacks.home"][1].setCurrentIndex(1)
+editor.choices["gg.now.accounts"][1].setCurrentIndex(3)
+editor.resize(720, 664)
+editor.packages.setFocus()
+shoot(editor, "privacy-profile.png")
+
+# The review is illustrative. No installed players or live settings are queried.
+sample_package = "com.bluestacks.quest"
+selected = Profile(name="Games", packages=(sample_package,), folders=("Promotions",),
+                   compiled=False)
+ready = Item(
+    Instance(T13, f"Games [{T13}]", "sample"),
+    (Step.create("package", sample_package, {},
+                 f"Back up and remove {sample_package} files\n/data/downloads/{sample_package}/base.apk"),
+     Step.create("shutdown", T13, {}, "Shut down this instance and verify that it stopped."),
+     Step.create("folder", "Promotions", {}, "Back up and empty Promotions")),
+    ("BlueStacks 5.22.250.1015", "System disk R/W mode: Readonly (unchanged)",
+     "Existing Engine patch verified.", "Android API 33. ADB, root and writable app storage verified."))
+blocked = Item(Instance(P9, f"Work [{P9}]", "sample"),
+               blocked="The selected player does not own this ADB listener.")
+app.setStyleSheet(theme.stylesheet_for(theme.LIGHT))
+review = ReviewDialog(w, Plan((ready, blocked), selected))
+review.resize(650, 446)
+shoot(review, "privacy-review.png")
+app.setStyleSheet(theme.stylesheet_for(theme.DARK))
+w.resize(W, H)
 
 # 8. Help dialog over the Instances page.
 goto(w, "instances")

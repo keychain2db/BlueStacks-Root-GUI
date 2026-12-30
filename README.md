@@ -172,10 +172,16 @@ This page exists because BlueStacks' own file picker hands Magisk an *"Invalid U
 ### Privacy
 
 <p align="center">
-  <img src="docs/screenshots/privacy.png" width="560" alt="Privacy page: BlueStacks ads and telemetry section with a Turn off ads and telemetry button and a Lock config file checkbox, and an in-guest tracker block section with an instance selected" />
+  <img src="docs/screenshots/privacy.png" width="660" alt="Privacy with the Debloating profile and instance checkboxes, global ad controls and the in-guest tracker block" />
 </p>
 
-Two separate things, both reversible and both optional:
+**Debloating** lets you review optional apps and promotional folders for one or more instances. Select an instance, choose **Essential Debloat** or **Extended Debloat** and click **Preview cleanup**. Choose **Advanced** to edit individual targets or **Profiles** to save, import or export choices. A shared setting requires you to select every affected instance.
+
+Review any temporary setup first, then check the exact file list before applying changes. App data and write restrictions are off by default. Backups stay on the same storage. **Restore backup** reviews recovery separately from the controls below.
+
+[See the cleanup guide](docs/debloating.md) for package eligibility, replacement Home apps, native permissions, recovery and current test coverage. Live BlueStacks 5 and Apple Silicon Air verification is still open.
+
+The other two Privacy controls work independently.
 
 - **BlueStacks ads & telemetry (all instances).** Click **Turn off ads & telemetry** to switch off BlueStacks' own ads, promos and stats uploads. This is what actually stops the ads, because BlueStacks shows them from the Windows side where nothing inside Android can reach. Measured on 5.22.250.1015, the ad and tracker connections went from 40 to 0. Every original setting is recorded, so **Restore BlueStacks defaults** puts them back exactly. BlueStacks sometimes turns a few back on; **Lock config file** prevents that, but also stops BlueStacks saving its own settings, so unlock it before changing anything in BlueStacks.
 - **In-guest tracker block.** Blocks known tracker domains for apps running *inside* Android. Pick an instance and click **Block in-guest trackers**; **Remove block** undoes it. It covers every instance on the same Android version and needs the engine patch.
@@ -424,10 +430,12 @@ The tool also fingerprints the image, so after a BlueStacks update replaces it, 
   - `nav_rail.py`: the left-side page list (Dashboard / Instances / Modules / Privacy)
   - `dashboard_page.py`, `instances_page.py`, `modules_page.py`, `privacy_page.py`: the four pages
   - `magisk_controller.py`, `privacy_controller.py`: the actions behind the Manager Root and Privacy buttons
+  - `debloat_section.py`, `debloat_dialogs.py`, `debloat_controller.py` handle selection, customization, review and progress inside Privacy
   - `help.py`: the **?** help text, per page, for Windows and Air
   - `progress.py`: the progress bar and step percentages
   - `theme.py`: light and dark themes
   - `engine_rules.py`: patch-gating and update-revert logic, testable without Qt
+- `debloat/` contains the reusable cleanup planner, profiles, recovery journal, Windows and Air adapters, and host, Android and launcher operations.
 - `registry_handler.py`: the single detection entry point. Reads BlueStacks from the Windows registry, and delegates to `macos_locator.py` on Mac.
 - `config_handler.py`: reads and writes `bluestacks.conf`
 - `instance_handler.py`: `.bstk` files, launching, closing BlueStacks processes
