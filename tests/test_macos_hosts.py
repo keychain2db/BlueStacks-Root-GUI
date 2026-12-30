@@ -9,6 +9,7 @@ or silently reverts the *other* feature.
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -58,9 +59,25 @@ def install(tmp_path, monkeypatch):
         # invalidates the fingerprints the state files are checked against.
         image.write_bytes(image.read_bytes() + b"+edit")
 
+    # The tiny image models a healthy volume. Keep these tests independent of
+    # the real host's free space and exercise the low-space guard separately.
+    monkeypatch.setattr(macos_root.shutil, "disk_usage", lambda path: SimpleNamespace(free=4 * 2**30))
     monkeypatch.setattr(macos_root, "open_image", fake_open_image)
     monkeypatch.setattr(platform_support, "IS_MACOS", True)
     return str(app), str(data), image, files
+
+
+def test_low_space_blocks_tracker_edit_before_backup(install, monkeypatch):
+    app, data, image, files = install
+    before = dict(files)
+    monkeypatch.setattr(macos_root.shutil, "disk_usage", lambda path: SimpleNamespace(free=2**29))
+
+    with pytest.raises(macos_root.RootError, match="Not enough free disk space"):
+        macos_hosts.apply(app, data_dir=data)
+
+    assert image.read_bytes() == b"pristine-image"
+    assert files == before
+    assert not os.listdir(data)
 
 
 def test_apply_adds_the_block_and_keeps_existing_entries(install):
