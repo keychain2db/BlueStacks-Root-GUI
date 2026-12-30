@@ -79,24 +79,38 @@ def _run(*args) -> str:
 
 
 def _home_filter(tree: str) -> bool:
-    # Require MAIN and HOME within *one* filter, not just two strings somewhere
-    # in the manifest. Android rechecks actual enabled components after install.
-    active, depth, element, intentions = False, -1, "", set()
+    # aapt indents XML children. Match a single activity filter that can
+    # receive implicit Home intents. A service or receiver cannot be a Home.
+    stack = []
+    intentions = set()
     for line in tree.splitlines():
         indent = len(line) - len(line.lstrip())
         text = line.strip()
         if text.startswith("E: "):
-            if indent <= depth:
-                active = False
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
             element = text[3:].split(" ", 1)[0]
+            stack.append((indent, element, not stack or stack[-1][2]))
             if element == "intent-filter":
-                active, depth, intentions = True, indent, set()
-        elif active and text.startswith("A: android:name("):
-            if element == "action" and '="android.intent.action.MAIN"' in text:
-                intentions.add("main")
-            if element == "category" and '="android.intent.category.HOME"' in text:
-                intentions.add("home")
-            if len(intentions) == 2:
+                intentions.clear()
+            continue
+        if not stack or indent <= stack[-1][0] or not stack[-1][2]:
+            continue
+        depth, element, _ = stack[-1]
+        if element in ("application", "activity", "activity-alias") and text.startswith(
+                ("A: android:enabled(", "A: android:exported(")):
+            # Do not guess the value of a resource reference.
+            if not re.search(r'=(?:\(type 0x12\)0x(?:f{8}|1)|"true")(?:\s|$)', text, re.I):
+                stack[-1] = (depth, element, False)
+            continue
+        if (len(stack) != 5 or stack[0][1] != "manifest" or stack[1][1] != "application"
+                or stack[2][1] not in ("activity", "activity-alias") or stack[3][1] != "intent-filter"):
+            continue
+        attribute = re.match(r'A: android:name\([^)]+\)="([^"]+)"', text)
+        if attribute:
+            intentions.add((element, attribute[1]))
+            if {("action", "android.intent.action.MAIN"), ("category", "android.intent.category.HOME"),
+                    ("category", "android.intent.category.DEFAULT")} <= intentions:
                 return True
     return False
 

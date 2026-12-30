@@ -17,6 +17,8 @@ TREE = """E: manifest
           A: android:name(0x01010003)="android.intent.action.MAIN"
         E: category
           A: android:name(0x01010003)="android.intent.category.HOME"
+        E: category
+          A: android:name(0x01010003)="android.intent.category.DEFAULT"
 """
 BADGING = ("package: name='org.example.home' versionCode='15' versionName='1.5'\n"
            "sdkVersion:'23'\nnative-code: 'arm64-v8a' 'x86_64'\n")
@@ -76,6 +78,25 @@ def test_reject_protected_packages_invalid_id_or_known_signer_conflict(local, na
     responses["package"] = BADGING.replace("org.example.home", name)
     with pytest.raises(RuntimeError):
         apk.inspect_apk(path, 33, ("x86_64",))
+
+
+@pytest.mark.parametrize("element", ["service", "receiver", "provider"])
+def test_only_activity_handlers_are_eligible_for_home(element):
+    assert not apk._home_filter(TREE.replace("E: activity", "E: " + element))
+
+
+@pytest.mark.parametrize("scope", ["application", "activity", "activity-alias"])
+def test_unavailable_home_is_rejected(scope):
+    tree = TREE.replace("E: activity", "E: activity-alias") if scope == "activity-alias" else TREE
+    assert apk._home_filter(tree)
+    attr = "enabled" if scope == "application" else "exported"
+    indent = "    " if scope == "application" else "      "
+    disabled = tree.replace("E: " + scope + "\n",
+                            f"E: {scope}\n{indent}A: android:{attr}(0x0101000e)=(type 0x12)0x0\n")
+    assert not apk._home_filter(disabled)
+    assert not apk._home_filter(disabled.replace("(type 0x12)0x0", "@0x7f0e0012"))
+    assert apk._home_filter(disabled.replace("(type 0x12)0x0", "(type 0x12)0xffffffff"))
+    assert not apk._home_filter(tree.replace("android.intent.category.DEFAULT", "other"))
 
 
 def test_reject_unverified_signer_and_mismatched_intent_filters(local):
