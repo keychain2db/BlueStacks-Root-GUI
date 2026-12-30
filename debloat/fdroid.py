@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import gzip
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -326,7 +328,9 @@ def _read_response(url: str, *, max_bytes: int, label: str, progress=None,
 
 
 class _RetryableTransfer(Exception):
-    pass
+    def __init__(self, message: str, *, integrity: bool = False):
+        super().__init__(message)
+        self.integrity = integrity
 
 
 def _fetch_bytes(url: str, *, max_bytes: int, label: str, progress=None,
@@ -340,20 +344,24 @@ def _fetch_bytes(url: str, *, max_bytes: int, label: str, progress=None,
                                   cancelled=cancelled, allow_gzip=allow_gzip,
                                   expected_size=expected_size)
             if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
-                raise _RetryableTransfer("F-Droid index did not match its signed SHA-256.")
+                raise _RetryableTransfer(
+                    "F-Droid index did not match its signed SHA-256.", integrity=True
+                )
             return data
         except CancelledError:
             raise
         except MetadataError:
             raise
-        except (urllib.error.URLError, urllib.error.HTTPError, OSError, EOFError,
-                TimeoutError, socket.timeout, gzip.BadGzipFile, _RetryableTransfer) as exc:
+        except (urllib.error.URLError, urllib.error.HTTPError, http.client.IncompleteRead,
+                OSError, EOFError, TimeoutError, socket.timeout, zlib.error,
+                _RetryableTransfer) as exc:
             last_error = exc
             if attempt + 1 == _ATTEMPTS:
                 break
             _progress(progress, f"{label} interrupted; retrying ({attempt + 2}/{_ATTEMPTS}).")
             time.sleep(_BACKOFF_SECONDS[attempt])
-    if expected_sha256 is not None:
+    if (expected_sha256 is not None and isinstance(last_error, _RetryableTransfer)
+            and last_error.integrity):
         raise SignatureError("F-Droid index failed the signed size or SHA-256 check.") from last_error
     raise DownloadError(f"{label} failed after {_ATTEMPTS} attempts. Check the connection and retry.") from last_error
 
@@ -588,8 +596,9 @@ def download_release(release: Release, destination: Path, *, progress=None,
             raise
         except DownloadError:
             raise
-        except (urllib.error.URLError, urllib.error.HTTPError, OSError, EOFError,
-                TimeoutError, socket.timeout, _RetryableTransfer) as exc:
+        except (urllib.error.URLError, urllib.error.HTTPError, http.client.IncompleteRead,
+                OSError, EOFError, TimeoutError, socket.timeout, zlib.error,
+                _RetryableTransfer) as exc:
             last_error = exc
             if attempt + 1 == _ATTEMPTS:
                 break

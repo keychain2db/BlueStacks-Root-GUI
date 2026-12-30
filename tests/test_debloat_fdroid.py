@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import time
 import urllib.error
+import zlib
 from dataclasses import replace
 
 import pytest
@@ -111,7 +113,8 @@ class Repository:
         index = {"repo": {}, "packages": {"fr.neamar.kiss": {"metadata": {},
                                                                     "versions": clean_versions}}}
         index_bytes = json.dumps(index, separators=(",", ":"), sort_keys=True).encode()
-        descriptor_bytes = b"tampered index" if corrupt_index else index_bytes
+        descriptor_bytes = (b"tampered index".ljust(len(index_bytes), b"x")
+                            if corrupt_index else index_bytes)
         digest = hashlib.sha256(index_bytes).hexdigest()
         entry = {
             "version": 30000,
@@ -205,6 +208,93 @@ def test_large_metadata_progress_is_throttled_and_cancel_checks_stay_per_chunk(m
         fdroid._read_response(url, max_bytes=10 * 1024 * 1024, label="F-Droid index",
                               expected_size=len(payload), cancelled=cancel_after_three_chunks)
     assert checks == 3
+
+
+def test_incomplete_metadata_read_retries_then_returns_actionable_download_error(monkeypatch):
+    payload = b"verified metadata body"
+    url = fdroid._REPO + "entry.json"
+    attempts = 0
+
+    class Interrupted(Response):
+        def read(self, _size=-1):
+            raise http.client.IncompleteRead(b"partial", len(payload) - 7)
+
+    def urlopen(_request, timeout):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return Interrupted(payload, url)
+        return Response(payload, url)
+
+    monkeypatch.setattr(fdroid.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(fdroid.time, "sleep", lambda _seconds: None)
+    messages = []
+    result = fdroid._fetch_bytes(
+        url, max_bytes=1024, label="F-Droid entry", progress=messages.append,
+        expected_size=len(payload), expected_sha256=hashlib.sha256(payload).hexdigest(),
+    )
+    assert result == payload and attempts == 2
+    assert any("retrying" in message for message in messages)
+
+    attempts = 0
+
+    def always_truncated(_request, timeout):
+        nonlocal attempts
+        attempts += 1
+        raise http.client.IncompleteRead(b"partial", 50)
+
+    monkeypatch.setattr(fdroid.urllib.request, "urlopen", always_truncated)
+    with pytest.raises(fdroid.DownloadError, match="F-Droid entry failed after"):
+        fdroid._fetch_bytes(url, max_bytes=1024, label="F-Droid entry")
+    assert attempts == fdroid._ATTEMPTS
+
+
+def test_corrupt_gzip_metadata_retries_and_never_becomes_signature_fallback(
+        monkeypatch, signing_keys):
+    payload = b"synthetic signed index content"
+    url = fdroid._REPO + "index-v2.json"
+    compressed = gzip.compress(payload)
+    attempts = 0
+
+    class ZlibInterrupted(Response):
+        def read(self, size=-1):
+            raise zlib.error("synthetic corrupt deflate stream")
+
+    def urlopen(_request, timeout):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return ZlibInterrupted(compressed, url, {
+                "Content-Encoding": "gzip", "Content-Length": str(len(compressed)),
+            })
+        return Response(compressed, url, {
+            "Content-Encoding": "gzip", "Content-Length": str(len(compressed)),
+        })
+
+    monkeypatch.setattr(fdroid.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(fdroid.time, "sleep", lambda _seconds: None)
+    result = fdroid._fetch_bytes(
+        url, max_bytes=1024, label="F-Droid index", allow_gzip=True,
+        expected_size=len(payload), expected_sha256=hashlib.sha256(payload).hexdigest(),
+    )
+    assert result == payload and attempts == 2
+
+    attempts = 0
+
+    def corrupt_gzip(_request, timeout):
+        nonlocal attempts
+        attempts += 1
+        return Response(b"not a gzip stream", url, {
+            "Content-Encoding": "gzip", "Content-Length": "17",
+        })
+
+    monkeypatch.setattr(fdroid.urllib.request, "urlopen", corrupt_gzip)
+    with pytest.raises(fdroid.DownloadError, match="F-Droid index failed after"):
+        fdroid._fetch_bytes(
+            url, max_bytes=1024, label="F-Droid index", allow_gzip=True,
+            expected_size=len(payload), expected_sha256=hashlib.sha256(payload).hexdigest(),
+        )
+    assert attempts == fdroid._ATTEMPTS
 
 
 def test_manual_download_chooses_newest_stable_and_rechecks_sdk_caps(
@@ -324,6 +414,57 @@ def test_download_retries_transient_failure_and_verifies_final_bytes(
     assert any("retrying" in message for message in messages)
     assert any("Downloading KISS" in message for message in messages)
     assert len(list(tmp_path.iterdir())) == 1
+
+
+def test_truncated_apk_read_retries_from_clean_temp_file(monkeypatch, signing_keys, tmp_path):
+    repo = Repository(monkeypatch, signing_keys,
+                      [Repository.version(233, "3.30.3", payload=APK_BYTES)])
+    info = apk.latest_kiss(33, ())
+    url = fdroid._REPO + "fr.neamar.kiss_233.apk"
+    attempts = 0
+    fail_all = False
+
+    class PartialThenIncomplete(Response):
+        def __init__(self, data, response_url, headers):
+            super().__init__(data, response_url, headers)
+            self._reads = 0
+
+        def read(self, size=-1):
+            self._reads += 1
+            if self._reads == 1:
+                return APK_BYTES[:7]
+            if self._reads == 2:
+                raise http.client.IncompleteRead(APK_BYTES[:7], len(APK_BYTES) - 7)
+            return b""
+
+    def urlopen(request, timeout):
+        nonlocal attempts
+        if request.full_url == url:
+            attempts += 1
+            if fail_all or attempts == 1:
+                return PartialThenIncomplete(APK_BYTES, url, {
+                    "Content-Length": str(len(APK_BYTES)),
+                })
+        return repo.urlopen(request, timeout)
+
+    monkeypatch.setattr(fdroid.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(fdroid.time, "sleep", lambda _seconds: None)
+    messages = []
+    target = tmp_path / "KISS.apk"
+    result = apk.download_kiss(target, info, progress=messages.append)
+
+    assert result == info and target.read_bytes() == APK_BYTES
+    assert attempts == 2
+    assert any("retrying" in message for message in messages)
+    assert list(tmp_path.iterdir()) == [target]
+
+    attempts = 0
+    fail_all = True
+    failed_target = tmp_path / "KISS-failed.apk"
+    with pytest.raises(fdroid.DownloadError, match="failed after"):
+        apk.download_kiss(failed_target, info)
+    assert attempts == fdroid._ATTEMPTS
+    assert not failed_target.exists()
 
 
 def test_bad_apk_digest_and_existing_destination_never_overwrite(
