@@ -171,9 +171,15 @@ def _inventory_program(package: Package, selection: dict[str, bool]) -> str:
         '  installed_out=$(pm list packages --user 0 "$pkg" 2>/dev/null) || pm_supported=0',
         '  users_out=$(pm list users 2>/dev/null) || pm_supported=0',
         '  current_user=$(am get-current-user 2>/dev/null) || current_user=-',
-        # Count records, not lines. Reject a second user even in condensed output.
-        '  user_count=$(printf "%s\\n" "$users_out" | grep -Fo "UserInfo{" | grep -c .) || user_count=0',
-        '  if [ "$user_count" = 1 ] && printf "%s\\n" "$users_out" | grep -Fq "UserInfo{0:"; then user0_exists=1; fi',
+        # Require the header and one complete owner row, including in the
+        # last check before a move. Reject truncated or condensed user lists.
+        '  user_rows=$(printf "%s\\n" "$users_out" | grep -c "[^[:space:]]") || user_rows=0',
+        '  if [ "$user_rows" = 2 ] &&',
+        '     printf "%s\\n" "$users_out" | head -n 1 | grep -Eq "^[[:space:]]*Users:[[:space:]]*$" &&',
+        '     printf "%s\\n" "$users_out" | grep -Eq '
+        '"^[[:space:]]*UserInfo[{]0:[^{}]*:[[:xdigit:]]+[}]([[:space:]]+running)?[[:space:]]*$"; then',
+        '    user0_exists=1',
+        '  fi',
         '  [ "$current_user" = "0" ] && current_user0=1 || :',
         '  registered_out=$(pm list packages -u --user 0 "$pkg" 2>/dev/null) || pm_supported=0',
         '  system_out=$(pm list packages -s --user 0 "$pkg" 2>/dev/null) || pm_supported=0',

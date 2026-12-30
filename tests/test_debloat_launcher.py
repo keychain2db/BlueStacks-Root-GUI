@@ -252,6 +252,35 @@ def test_wrong_installed_digest_blocks_home_settings_and_keeps_original(
     assert "am start -a android.settings.HOME_SETTINGS" not in device.calls
 
 
+@pytest.mark.parametrize("output", [
+    "Users:\n  UserInfo{0:Owner:13} running\n  UserInfo{10:",
+    "Users:\n  UserInfo{0:Owner:13} running\n  UserInfo{",
+    "Users:\n  UserInfo{:Owner:13}",
+    "  UserInfo{0:Owner:13} running",
+    "Users:\n  UserInfo{0:Owner:13",
+    "Users:\n  UserInfo{0:Owner:13} running\n  UserInfo{0:Owner:13}",
+    "Users:\n  UserInfo{0:Owner:13} running\n  UserIn",
+    "Users:\n  UserInfo{0:Owner:13} running  UserInfo{10:Work:30}",
+    "Users:",
+    "",
+])
+def test_ambiguous_android_user_output_blocks_install(monkeypatch, output):
+    device = FakeDevice()
+    shell = device.shell
+    monkeypatch.setattr(device, "shell", lambda command:
+                        output if command == "pm list users" else shell(command))
+    with pytest.raises(RuntimeError, match="Android user scope"):
+        launcher.HomeManager(device, RELEASE)._require_new_package(LOCAL)
+    assert LOCAL not in device.installed and device.default == OLD
+
+
+def test_complete_owner_record_allows_localized_name_and_hex_flags(monkeypatch):
+    device = FakeDevice()
+    output = "Users:\r\n\tUserInfo{0:Propriétaire du jeu:c13} running\r\n"
+    monkeypatch.setattr(device, "shell", lambda command: output)
+    assert launcher.HomeManager(device, RELEASE)._users() == (0,)
+
+
 def test_install_blocks_retained_package_and_secondary_user_drift(tmp_path, monkeypatch):
     device = FakeDevice()
     path = tmp_path / "home.apk"
@@ -285,6 +314,15 @@ def test_recovery_leaves_new_bytes_when_other_android_users_make_removal_ambiguo
     device.next_install_package = LOCAL
     with pytest.raises(RuntimeError, match="did not confirm"):
         launcher.HomeManager(device, RELEASE).apply(step, str(path))
+
+    shell = device.shell
+    with monkeypatch.context() as patch:
+        truncated = "Users:\n  UserInfo{0:Owner:13} running\n  UserInfo{"
+        patch.setattr(device, "shell", lambda command:
+                      truncated if command == "pm list users" else shell(command))
+        with pytest.raises(RuntimeError, match="Android user scope"):
+            launcher.HomeManager(device, RELEASE).restore(step)
+        assert device.default == OLD and LOCAL in device.installed
 
     device.users = (0, 10)
     with pytest.raises(RuntimeError, match="Other Android users"):

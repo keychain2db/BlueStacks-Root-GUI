@@ -25,7 +25,7 @@ _COMPONENT = re.compile(
     r"([A-Za-z0-9_.$]+)"
 )
 _REMOTE_APK = re.compile(r"/[A-Za-z0-9._~=+/-]+\.apk\Z")
-_USER = re.compile(r"UserInfo\{([0-9]+):")
+_USER = re.compile(r"UserInfo\{(0|[1-9][0-9]{0,9}):[^{}\r\n]*:[0-9a-fA-F]+\}(?:\s+running)?")
 
 
 class HomeManager:
@@ -433,11 +433,18 @@ class HomeManager:
         self._maybe_qualify_kiss(current["default"], current["sdk"], current["abis"])
 
     def _users(self) -> tuple[int, ...]:
-        output = self._shell("pm list users")
-        users = tuple(sorted({int(value) for value in _USER.findall(output)}))
-        if not users:
-            raise RuntimeError("Android user scope is ambiguous; the new launcher was left installed.")
-        return users
+        # A partial second row must never be mistaken for a single-user device.
+        rows = [line.strip() for line in self._shell("pm list users").splitlines() if line.strip()]
+        ambiguous = "Android user scope is ambiguous. No launcher will be installed or removed."
+        if len(rows) < 2 or rows[0] != "Users:":
+            raise RuntimeError(ambiguous)
+        users = set()
+        for row in rows[1:]:
+            match = _USER.fullmatch(row)
+            if not match or int(match[1]) in users:
+                raise RuntimeError(ambiguous)
+            users.add(int(match[1]))
+        return tuple(sorted(users))
 
     def _remove_new_launcher(self, state: dict) -> None:
         if state["source"] not in ("local", "kiss"):

@@ -135,7 +135,7 @@ def test_catalog_packages_inspect_without_ambient_paths():
         assert all(path.endswith(".apk") for path in snapshot["paths"])
         assert json.loads(json.dumps(snapshot))["fingerprint"] == snapshot["fingerprint"]
         assert package.directory in shell.scripts[0]
-        assert 'grep -Fo "UserInfo{"' in shell.scripts[0]
+        assert shell.scripts[0].count("pm list users") == 1
         needs_scan = package.group in ("Billing", "Accounts") or package.name == "gg.now.ads.service"
         assert ("dumpsys package queries" in shell.scripts[0]) is needs_scan
         if needs_scan:
@@ -760,17 +760,41 @@ def test_posix_data_only_round_trip_rejects_nested_corruption():
     os.name == "nt" or not Path("/bin/sh").is_file(),
     reason="generated guest shell scripts need a local POSIX shell",
 )
-@pytest.mark.parametrize("separator", ["\n", " "])
-def test_posix_inventory_protects_multiple_android_users(separator):
+@pytest.mark.parametrize("users", [
+    "Users:\n    UserInfo{0:Owner:13}\n    UserInfo{10:Work profile:30}",
+    "Users:\n  UserInfo{0:Owner:13} running\n  UserInfo{10:",
+    "Users:\n  UserInfo{0:Owner:13} running\n  UserInfo{",
+    "Users:\n  UserInfo{:Owner:13}",
+    "  UserInfo{0:Owner:13} running",
+    "Users:\n  UserInfo{0:Owner:13",
+    "Users:\n  UserInfo{0:Owner:13} running\n  UserInfo{0:Owner:13}",
+    "Users:\n  UserInfo{0:Owner:13} running\n  UserIn",
+    "Users:\n  UserInfo{0:Owner:13} running  UserInfo{10:Work:30}",
+    "Users:",
+    "",
+])
+def test_posix_inventory_protects_multiple_or_ambiguous_android_users(users):
     package = CATALOG["com.bluestacks.piggy"]
     with tempfile.TemporaryDirectory(prefix="bluestacks-guest-users-") as directory:
         root = Path(directory)
         root_data, _, apk_path, _, _, _, shim_dir, mode_file = _posix_guest_fixture(root, package)
-        users = "Users:\n    UserInfo{0:Owner:13}" + separator + "    UserInfo{10:Work profile:30}"
         shell = PosixGuestShell(root_data, apk_path, shim_dir, mode_file, users)
         snapshot = GuestPackages(shell).inspect(package, apk=True, compiled=False, data=False)
         assert snapshot["status"] == "protected"
         assert "only Android user" in snapshot["reason"]
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or not Path("/bin/sh").is_file(),
+    reason="generated guest shell scripts need a local POSIX shell",
+)
+def test_posix_inventory_accepts_localized_owner_and_running_state(tmp_path):
+    package = CATALOG["com.bluestacks.piggy"]
+    root, _, apk_path, _, _, _, shims, modes = _posix_guest_fixture(tmp_path, package)
+    users = "Users:\n\tUserInfo{0:Propriétaire du jeu:c13} running"
+    shell = PosixGuestShell(root, apk_path, shims, modes, users)
+    snapshot = GuestPackages(shell).inspect(package, apk=True, compiled=False, data=False)
+    assert snapshot["status"] == "ready"
 
 
 @pytest.mark.skipif(
