@@ -14,7 +14,7 @@ permissions:
 jobs:
   build-and-test:
     if: github.repository == 'keychain2db/BlueStacks-Root-GUI' && github.ref == 'refs/heads/feature/privacy-panel-debloating' && github.actor == 'keychain2db'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     env:
       APP_BASELINE: a5d8ea59cf7480ce281f2afc3e7dec6892f95210
