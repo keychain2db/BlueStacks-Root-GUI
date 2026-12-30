@@ -1,7 +1,10 @@
 """ADB transport contract with no ADB server, socket or emulator required."""
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+from pathlib import Path
 from subprocess import CompletedProcess
 
 import pytest
@@ -136,6 +139,38 @@ def test_large_guest_inventory_is_streamed_to_the_same_boot(monkeypatch, tmp_pat
     with pytest.raises(RuntimeError, match="changed"):
         client.root(program)
     assert len(streamed) == 1
+
+
+@pytest.mark.skipif(os.name == "nt" or not Path("/bin/sh").is_file(), reason="POSIX shell required")
+@pytest.mark.parametrize("transfer", ["full", "truncated", "different-boot", "failed"])
+def test_streamed_shell_requires_complete_program_and_success(monkeypatch, tmp_path, transfer):
+    client, _, _ = _fixture(monkeypatch, tmp_path)
+    client.probe()
+    client._direct = True
+    # Use the actual stream framing with a synthetic boot ID and a harmless
+    # local action. A partial transfer must never run even the first command.
+    root = tmp_path.resolve()
+    (root / "boot").write_text(BOOT if transfer != "different-boot" else "changed")
+    program = "printf 'ran' > result\n" + "# padding\n" * 400
+    program += "exit 17" if transfer == "failed" else "printf 'verified\\n'"
+
+    def transport(args, timeout, *, payload):
+        assert args == ["shell", "-T", "sh -s"]
+        data = payload.replace(b"/proc/sys/kernel/random/boot_id", b"boot")
+        if transfer == "truncated":
+            data = data[:len(data) // 2]
+        run = subprocess.run(["/bin/sh", "-s"], cwd=root, input=data, capture_output=True,
+                             timeout=5, env={"PATH": "/usr/bin:/bin"})
+        # Old ADB transports cannot reliably report the exit code.
+        return run.stdout.decode().strip()
+
+    monkeypatch.setattr(client, "_run", transport)
+    if transfer == "full":
+        assert client.root(program) == "verified"
+    else:
+        with pytest.raises(RuntimeError, match="Android could not verify"):
+            client.root(program)
+    assert (root / "result").exists() == (transfer in ("full", "failed"))
 
 
 @pytest.mark.parametrize("port", [-1, 0, 443, 65536])
