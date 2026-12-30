@@ -239,8 +239,11 @@ class ReviewDialog(QDialog):
         if ready and not plan.recovery:
             profiles = plan.profile
             if any(s.kind == "package" for it in ready for s in it.steps):
-                notes.append("File removal and Android uninstallation are separate. "
-                             "A stale Android registration will be reported.")
+                notes.append("Force-stopping an app can discard unsaved changes. "
+                             "You may need to reopen it to resume background activity.")
+                if profiles.apk:
+                    notes.append("File removal and Android uninstallation are separate. "
+                                 "A stale Android registration will be reported.")
                 if profiles.data:
                     notes.append("App data can include local progress and sign-in state.")
             if any(s.kind == "folder" for it in ready for s in it.steps) and profiles.restrict:

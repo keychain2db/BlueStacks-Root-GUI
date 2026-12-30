@@ -165,7 +165,7 @@ class Engine:
                 raise RuntimeError(f"Could not verify the selected files for {name}.")
             if package.home:
                 homes.append(name)
-            detail = f"Back up and remove {name} files\n" + "\n".join(snapshot["paths"])
+            detail = f"Force-stop {name}, then back up and remove these files\n" + "\n".join(snapshot["paths"])
             if package.sensitive:
                 detail += "\nThis may affect sign-in or purchases."
             steps.append(Step.create("package", name, snapshot, detail))

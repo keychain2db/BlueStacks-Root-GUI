@@ -147,7 +147,8 @@ selected = Profile(name="Games", packages=(sample_package,), folders=("Promotion
 ready = Item(
     Instance(T13, f"Games [{T13}]", "sample"),
     (Step.create("package", sample_package, {},
-                 f"Back up and remove {sample_package} files\n/data/downloads/{sample_package}/base.apk"),
+                 f"Force-stop {sample_package}, then back up and remove these files\n"
+                 f"/data/downloads/{sample_package}/base.apk"),
      Step.create("shutdown", T13, {}, "Shut down this instance and verify that it stopped."),
      Step.create("folder", "Promotions", {}, "Back up and empty Promotions")),
     ("BlueStacks 5.22.250.1015", "System disk R/W mode: Readonly (unchanged)",
@@ -156,7 +157,7 @@ blocked = Item(Instance(P9, f"Work [{P9}]", "sample"),
                blocked="The selected player does not own this ADB listener.")
 app.setStyleSheet(theme.stylesheet_for(theme.LIGHT))
 review = ReviewDialog(w, Plan((ready, blocked), selected))
-review.resize(650, 446)
+review.resize(650, 472)
 shoot(review, "privacy-review.png")
 app.setStyleSheet(theme.stylesheet_for(theme.DARK))
 w.resize(W, H)

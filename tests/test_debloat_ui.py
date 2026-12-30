@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QDialog, QFileDialog, QMessageBox
+from PyQt5.QtWidgets import QDialog, QFileDialog, QLabel, QMessageBox
 
 from debloat.engine import Engine, Instance, Item, Plan
 from debloat.journal import Journal, Step
@@ -196,6 +196,21 @@ def test_review_is_safe_by_default_and_shows_consequences(qtbot):
     assert not dialog.confirm.isDefault()
     qtbot.keyClick(dialog, Qt.Key_Escape)
     assert dialog.result() == QDialog.Rejected
+
+
+@pytest.mark.parametrize("operation", ["apk", "compiled", "data"])
+def test_file_review_discloses_force_stop_before_confirmation(subject, qtbot, operation):
+    _, manager, platform, _ = subject
+    profile = Profile(packages=ESSENTIAL[:1], folders=(), apk=operation == "apk",
+                      compiled=operation == "compiled", data=operation == "data")
+    plan = manager._engine.preview(("Work",), profile)
+    dialog = ReviewDialog(None, plan)
+    qtbot.addWidget(dialog)
+    assert f"Force-stop {ESSENTIAL[0]}" in dialog.content.toPlainText()
+    notes = " ".join(label.text() for label in dialog.findChildren(QLabel))
+    assert "unsaved changes" in notes and "background activity" in notes
+    assert ("stale Android registration" in notes) == (operation == "apk")
+    assert not platform.events
 
 
 def test_preview_and_decline_have_no_effect_and_run_off_ui_thread(subject, qtbot, monkeypatch):

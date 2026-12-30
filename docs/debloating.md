@@ -40,6 +40,8 @@ The 13 catalog entries are candidates. Each instance gets its own checks. For ex
 - Older Android builds may lack [role information](https://developer.android.com/reference/android/app/role/RoleManager) or the [package visibility data](https://developer.android.com/training/package-visibility/declaring) used for these checks. The review explains skipped items. Folder-only cleanup remains available without these Android features.
 - **APK files**, **Compiled code** and **Application data** are independent. APK removal can leave a Package Manager entry. Android may rebuild compiled code or recreate app data when an app runs again.
 
+Save your work first. Android force-stops each eligible app before its files move, even if you selected only compiled code or data. Unsaved changes can be lost. Reopen an app you kept or restored if its notifications or other background activity stop.
+
 ## Home apps
 
 If a selected package supplies Home, the tool checks Android's enabled Home apps and current default. It reuses a suitable installed Home. If several alternatives are available, choose the one you want in Android Home settings.
