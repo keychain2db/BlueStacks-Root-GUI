@@ -112,18 +112,28 @@ class DebloatSection(QGroupBox):
         layout.addWidget(self.empty)
 
         self.home_row = QWidget()
-        home = QHBoxLayout(self.home_row)
+        home = QVBoxLayout(self.home_row)
         home.setContentsMargins(0, 0, 0, 0)
+        controls = QHBoxLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        self.home_controls = controls
         self.launcher = text_label()
         self.browse = button("Local APK…", "Review a local Home APK. Signer trust applies to this file only.")
         self.download = button("Get KISS…", "Save the verified KISS release from F-Droid for one-file review.")
-        self.clear_apk = button("Clear", "Forget this local file and use automatic Home detection.")
-        home.addWidget(self.launcher, 1)
+        self.clear_apk = button(
+            "Clear local APK", "Clear this file and return to the profile's automatic Home choice.")
+        self.clear_apk.setAccessibleName("Clear local Home APK")
+        controls.addWidget(self.launcher, 1)
         sources = QHBoxLayout()
         for widget in (self.browse, self.download, self.clear_apk):
             sources.addWidget(widget)
-        home.addLayout(sources)
-        self._rows.append(home)
+        controls.addLayout(sources)
+        home.addLayout(controls)
+        self.home_note = text_label()
+        self.home_note.setObjectName("DebloatHomeNote")
+        self.home_note.setAccessibleName("Home replacement choice")
+        home.addWidget(self.home_note)
+        self._rows.append(controls)
         layout.addWidget(self.home_row)
 
         actions = QHBoxLayout()
@@ -164,7 +174,7 @@ class DebloatSection(QGroupBox):
         available = width - frame.left() - frame.right()
         for row in self._rows:
             sizes = [row.itemAt(i).minimumSize().width() for i in range(row.count())]
-            if row is self.home_row.layout():
+            if row is self.home_controls:
                 sizes[0] = max(sizes[0], self.launcher.fontMetrics().horizontalAdvance(self.launcher.text()))
             required = sum(sizes) + max(0, len(sizes) - 1) * row.spacing()
             direction = QBoxLayout.TopToBottom if required > available else QBoxLayout.LeftToRight
@@ -173,15 +183,20 @@ class DebloatSection(QGroupBox):
         self.instances.fit_rows()
 
     def set_profiles(self, saved, selected=None):
+        previous = self.profiles.currentData() if self.profiles.count() else None
         self.profiles.blockSignals(True)
         self.profiles.clear()
-        for choice in (Profile(), Profile.extended(), self._advanced):
+        for choice in (Profile.essential(), Profile.extended(), self._advanced):
             self.profiles.addItem(choice.name if self.profiles.count() < 2 else "Advanced", choice)
         self.profiles.addItem("Custom…", None)
         for choice in saved:
             self.profiles.addItem("Custom / " + choice.name, choice)
-        index = next((i for i in range(4, self.profiles.count())
-                      if self.profiles.itemData(i) == selected), 0)
+        wanted = selected if selected is not None else previous
+        start = 4 if selected is not None else 0
+        index = 1
+        if wanted is not None:
+            index = next((i for i in range(start, self.profiles.count())
+                          if self.profiles.itemData(i) == wanted), 1)
         self.profiles.setCurrentIndex(index)
         self.profiles.blockSignals(False)
         self._previous_index = index
@@ -215,18 +230,33 @@ class DebloatSection(QGroupBox):
             self.profiles.currentIndex(), f"{len(profile.selected)} package candidates")
         self.description.setText(f"{scope}  /  {len(profile.folders)} folders"
                                  + ("  /  " + ", ".join(operations) if operations else ""))
-        needs_home = profile.guest and any(CATALOG[name].home for name in profile.selected)
+        needs_home = profile.guest and (
+            profile.automatic_kiss or any(CATALOG[name].home for name in profile.selected))
         self.home_row.setVisible(needs_home)
         self.set_local_apk(self._local)
         self._refresh()
+
+    def _update_home_note(self):
+        profile = self.profile()
+        if self._local:
+            self.home_note.setText(
+                "This local APK takes precedence for a needed Home replacement. Clear it to use "
+                "the profile's automatic KISS choice. A working third-party Home default is kept.")
+        else:
+            kiss = "enabled" if profile.automatic_kiss else "disabled"
+            self.home_note.setText(
+                f"Automatic KISS is {kiss} for this profile. Preview checks for a working "
+                "third-party Home default and keeps it.")
 
     def set_local_apk(self, path):
         self._local = path
         name = Path(path).name if path else "Automatic"
         self.launcher.setToolTip("<qt>" + escape(name) + "</qt>")
         display = name if len(name) <= 30 else name[:15] + "…" + name[-12:]
-        self.launcher.setText(f"Home app ({display})")
+        self.launcher.setText(
+            f"Home app (local APK: {display})" if path else "Home app (profile choice)")
         self.clear_apk.setVisible(bool(path))
+        self._update_home_note()
 
     def local_apk(self):
         return self._local if not self.home_row.isHidden() else ""

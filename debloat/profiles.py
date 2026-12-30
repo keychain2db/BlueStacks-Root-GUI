@@ -11,23 +11,25 @@ from pathlib import Path
 
 from .model import CATALOG, ESSENTIAL, FOLDERS
 
-_VERSION = 1
+_VERSION = 2
 _MAX_SIZE = 32 * 1024
 _LISTS = ("packages", "folders", "allowlist", "blocklist", "excluded")
 
 
 @dataclass(frozen=True)
 class Profile:
-    name: str = "Essential Debloat"
-    packages: tuple[str, ...] = ESSENTIAL
+    name: str = "Extended Debloat"
+    packages: tuple[str, ...] = tuple(CATALOG)
     folders: tuple[str, ...] = FOLDERS
     apk: bool = True
     compiled: bool = True
     data: bool = False
-    restrict: bool = False
+    restrict: bool = True
     allowlist: tuple[str, ...] = ()
     blocklist: tuple[str, ...] = ()
     excluded: tuple[str, ...] = ()
+    # None follows the effective package selection. Explicit choices survive edits.
+    auto_kiss: bool | None = None
 
     def __post_init__(self) -> None:
         if (not isinstance(self.name, str) or not 1 <= len(self.name) <= 64
@@ -45,9 +47,25 @@ class Profile:
         if any(type(v) is not bool for v in (self.apk, self.compiled, self.data, self.restrict)):
             raise ValueError("Cleanup switches must be true or false.")
 
+        if self.auto_kiss is not None and type(self.auto_kiss) is not bool:
+            raise ValueError("Automatic KISS must follow the selection or be on or off.")
+
+    @classmethod
+    def essential(cls) -> Profile:
+        return cls("Essential Debloat", ESSENTIAL)
+
     @classmethod
     def extended(cls) -> Profile:
-        return cls("Extended Debloat", tuple(CATALOG))
+        return cls()
+
+    @property
+    def automatic_kiss(self) -> bool:
+        """Extended includes Launcher 3. Advanced changes follow its effective policy."""
+        if not self.guest:
+            return False
+        if self.auto_kiss is not None:
+            return self.auto_kiss
+        return "com.uncube.launcher3" in self.selected
 
     @property
     def selected(self) -> tuple[str, ...]:
@@ -78,9 +96,16 @@ class Profile:
             obj = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique)
         except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
             raise ValueError("Choose a valid UTF-8 cleanup profile.") from exc
-        if (not isinstance(obj, dict) or type(obj.get("version")) is not int
-                or obj.pop("version") != _VERSION or set(obj) != {f.name for f in fields(cls)}):
-            raise ValueError("Unsupported version, missing choices or unexpected profile fields.")
+        if not isinstance(obj, dict) or type(obj.get("version")) is not int:
+            raise ValueError("Expected a cleanup profile with an integer version.")
+        version = obj.pop("version")
+        if version == 1 and "auto_kiss" not in obj:
+            # A saved v1 choice never requested an automatic launcher download.
+            obj["auto_kiss"] = False
+        elif version != _VERSION:
+            raise ValueError("Unsupported cleanup profile version.")
+        if set(obj) != {f.name for f in fields(cls)}:
+            raise ValueError("Missing choices or unexpected profile fields.")
         for key in _LISTS:
             if not isinstance(obj[key], list):
                 raise ValueError(f"Expected a list of {key}.")

@@ -75,18 +75,34 @@ def test_selection_is_independent_from_tracker_and_refresh_never_widens(qtbot):
 def test_all_presets_and_profile_editor(qtbot, subject):
     window, manager, _, _ = subject
     section = manager.section
+    assert section.profiles.currentIndex() == 1
+    assert section.profile() == Profile.extended()
+    assert section.profile().restrict
     assert [section.profiles.itemText(i) for i in range(4)] == [
         "Essential Debloat", "Extended Debloat", "Advanced", "Custom…"]
-    assert section.home_row.isHidden()
+    assert not section.home_row.isHidden()
+    section.set_profiles([])
+    assert section.profile() == Profile.extended()
+    section.profiles.setCurrentIndex(0)
+    assert section.profile() == Profile.essential()
+    section.set_profiles([])
+    assert section.profile() == Profile.essential()
     section.profiles.setCurrentIndex(1)
     assert section.profile() == Profile.extended()
     assert not section.home_row.isHidden()
     section.set_local_apk("launcher.apk")
     assert section.local_apk() == "launcher.apk"
+    assert "local APK takes precedence" in section.home_note.text()
+    assert "working third-party Home default" in section.home_note.text()
+    section.clear_apk.click()
+    assert not section.local_apk()
+    assert "Automatic KISS is enabled" in section.home_note.text()
     section.profiles.setCurrentIndex(0)
     assert section.local_apk() == ""
-    edit = ProfileEditor(window, Profile())
+    assert section.home_row.isHidden()
+    edit = ProfileEditor(window, Profile.essential())
     qtbot.addWidget(edit)
+    assert edit.restrict.isChecked()
     edit.choices[ESSENTIAL[0]][1].setCurrentIndex(1)
     edit.choices[ESSENTIAL[1]][1].setCurrentIndex(3)
     edit.choices["gg.now.accounts"][1].setCurrentIndex(2)
@@ -108,7 +124,7 @@ def test_all_presets_and_profile_editor(qtbot, subject):
 
 
 def test_profile_editor_shows_effective_policy_and_remembers_the_checkbox(qtbot):
-    original = replace(Profile(), allowlist=ESSENTIAL[:1])
+    original = replace(Profile.essential(), allowlist=ESSENTIAL[:1])
     editor = ProfileEditor(None, original)
     qtbot.addWidget(editor)
     row, policy = editor.choices[ESSENTIAL[0]]
@@ -124,13 +140,78 @@ def test_profile_editor_shows_effective_policy_and_remembers_the_checkbox(qtbot)
     assert ESSENTIAL[0] not in editor.value.packages
 
 
+def test_automatic_kiss_tracks_package_policies_and_manual_override(qtbot):
+    extended = ProfileEditor(None, Profile.extended())
+    qtbot.addWidget(extended)
+    assert extended.auto_kiss.isChecked()
+    assert extended.kiss_reset.isHidden()
+
+    editor = ProfileEditor(None, Profile.essential())
+    qtbot.addWidget(editor)
+    target = "com.uncube.launcher3"
+    row, policy = editor.choices[target]
+    assert not editor.auto_kiss.isChecked()
+    assert editor.auto_kiss.isEnabled()
+    assert editor.kiss_reset.isHidden()
+    assert "working third-party Home app" in editor.kiss_note.text()
+
+    row.setCheckState(0, Qt.Checked)
+    assert editor.auto_kiss.isChecked()
+    policy.setCurrentIndex(1)
+    assert not editor.auto_kiss.isChecked()
+    policy.setCurrentIndex(2)
+    assert editor.auto_kiss.isChecked()
+    policy.setCurrentIndex(3)
+    assert not editor.auto_kiss.isChecked()
+    policy.setCurrentIndex(0)
+    assert editor.auto_kiss.isChecked()
+
+    editor.operations["apk"].setChecked(False)
+    editor.operations["compiled"].setChecked(False)
+    assert not editor.auto_kiss.isChecked()
+    assert not editor.auto_kiss.isEnabled()
+    editor.operations["apk"].setChecked(True)
+    assert editor.auto_kiss.isChecked()
+
+    editor.auto_kiss.click()
+    assert editor._auto_kiss is False
+    assert not editor.auto_kiss.isChecked()
+    assert not editor.kiss_reset.isHidden()
+    policy.setCurrentIndex(3)
+    assert editor._auto_kiss is False
+    assert not editor.auto_kiss.isChecked()
+    editor.kiss_reset.click()
+    assert editor._auto_kiss is None
+    assert editor.auto_kiss.isChecked() is False
+    policy.setCurrentIndex(2)
+    assert editor.auto_kiss.isChecked()
+
+    editor.finish(False)
+    assert editor.value.auto_kiss is None
+    assert editor.result() == QDialog.Accepted
+
+
+def test_saved_manual_kiss_choice_survives_editor_package_changes(qtbot):
+    saved = replace(Profile.extended(), auto_kiss=False)
+    editor = ProfileEditor(None, saved)
+    qtbot.addWidget(editor)
+    assert not editor.auto_kiss.isChecked()
+    assert not editor.kiss_reset.isHidden()
+    row, policy = editor.choices["com.uncube.launcher3"]
+    policy.setCurrentIndex(3)
+    policy.setCurrentIndex(0)
+    assert not editor.auto_kiss.isChecked()
+    editor.finish(False)
+    assert editor.value.auto_kiss is False
+
+
 def test_profile_export_import_and_save_are_choice_only(subject, monkeypatch, tmp_path):
     _, manager, platform, _ = subject
     path = tmp_path / "choices.json"
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(path), ""))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a: (str(path), ""))
     manager.export_profile()
-    assert Profile.read(path) == Profile()
+    assert Profile.read(path) == Profile.extended()
 
     def accept(editor):
         editor.name.setText("Backup")
@@ -139,7 +220,7 @@ def test_profile_export_import_and_save_are_choice_only(subject, monkeypatch, tm
 
     monkeypatch.setattr(ProfileEditor, "exec_", accept)
     manager.import_profile()
-    assert manager.section.profile() == replace(Profile(), name="Backup")
+    assert manager.section.profile() == replace(Profile.extended(), name="Backup")
     assert manager.store.all() == [manager.section.profile()]
     before = manager.section.profile()
     monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.No)
@@ -147,7 +228,7 @@ def test_profile_export_import_and_save_are_choice_only(subject, monkeypatch, tm
     assert manager.section.profile() == before
     path.write_text('{"command":"run"}', encoding="utf-8")
     manager.import_profile()
-    assert "unexpected" in manager.section.status.text()
+    assert "profile with an integer version" in manager.section.status.text()
     assert not platform.events
 
 
@@ -196,6 +277,16 @@ def test_review_is_safe_by_default_and_shows_consequences(qtbot):
     assert not dialog.confirm.isDefault()
     qtbot.keyClick(dialog, Qt.Key_Escape)
     assert dialog.result() == QDialog.Rejected
+
+
+def test_review_calls_out_skipped_home_replacement(qtbot):
+    issue = "A verified third-party Home app is already the default."
+    item = Item(Instance("Work", "Work", "id"), home_issue=issue)
+    dialog = ReviewDialog(None, Plan((item,), Profile.essential()))
+    qtbot.addWidget(dialog)
+    content = dialog.content.toPlainText()
+    assert "Home replacement skipped." in content
+    assert issue in content
 
 
 @pytest.mark.parametrize("operation", ["apk", "compiled", "data"])

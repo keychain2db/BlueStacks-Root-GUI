@@ -68,7 +68,8 @@ class ProfileEditor(QDialog):
             policy.setCurrentIndex(3 if key in profile.excluded else 1 if key in profile.allowlist
                                    else 2 if key in profile.blocklist else 0)
             policy.setToolTip("Protect and Exclude override removal. Clean still requires device checks.")
-            policy.currentIndexChanged.connect(lambda index, item=row: self._policy(item, index))
+            policy.currentIndexChanged.connect(
+                lambda index, item=row: self._policy_changed(item, index))
             self._policy(row, policy.currentIndex())
             self.packages.setItemWidget(row, 2, policy)
             self.choices[key] = row, policy
@@ -105,6 +106,29 @@ class ProfileEditor(QDialog):
         self.restrict.toggled.connect(self.warning.setVisible)
         self.warning.setVisible(profile.restrict)
         layout.addWidget(self.warning)
+
+        home_label_text = "Automatically download, install, and set KISS Launcher as default"
+        home_row = QHBoxLayout()
+        home_row.setContentsMargins(0, 0, 0, 0)
+        self.auto_kiss = QCheckBox()
+        self.auto_kiss.setAccessibleName(home_label_text)
+        self.kiss_label = QLabel(home_label_text)
+        self.kiss_label.setTextFormat(Qt.PlainText)
+        self.kiss_label.setWordWrap(True)
+        self.kiss_label.setBuddy(self.auto_kiss)
+        home_row.addWidget(self.auto_kiss, 0, Qt.AlignTop)
+        home_row.addWidget(self.kiss_label, 1)
+        self.kiss_reset = QPushButton("Use automatic rules")
+        self.kiss_reset.setToolTip(
+            "Clear the manual KISS choice and follow the effective package selection again.")
+        home_row.addWidget(self.kiss_reset, 0, Qt.AlignTop)
+        layout.addLayout(home_row)
+        self.kiss_note = text_label()
+        self.kiss_note.setObjectName("DebloatHomePreferenceNote")
+        self.kiss_note.setAccessibleName("Automatic KISS preference details")
+        layout.addWidget(self.kiss_note)
+        self._auto_kiss = profile.auto_kiss
+
         self.error = text_label()
         self.error.hide()
         frame.addWidget(self.error)
@@ -115,6 +139,12 @@ class ProfileEditor(QDialog):
         self.store.clicked.connect(lambda: self.finish(True))
         buttons.rejected.connect(self.reject)
         frame.addWidget(buttons)
+        self.packages.itemChanged.connect(self._choices_changed)
+        for widget in (*self.operations.values(), *self.folders.values(), self.restrict):
+            widget.toggled.connect(self._choices_changed)
+        self.auto_kiss.toggled.connect(self._set_manual_kiss)
+        self.kiss_reset.clicked.connect(self._use_automatic_kiss)
+        self._update_kiss()
         (self.store if save_as else self.use).setDefault(True)
         if save_as:
             self.name.setFocus()
@@ -135,6 +165,74 @@ class ProfileEditor(QDialog):
             row.setCheckState(0, Qt.CheckState(remembered))
             row.setData(0, Qt.UserRole, None)
 
+    def _policy_changed(self, row, index):
+        self._policy(row, index)
+        self._update_kiss()
+
+    def _choices_changed(self, *_args):
+        self._update_kiss()
+
+    def _profile_from_controls(self):
+        packages = []
+        allowlist = []
+        blocklist = []
+        excluded = []
+        for key, (row, policy) in self.choices.items():
+            index = policy.currentIndex()
+            remembered = row.data(0, Qt.UserRole)
+            if (remembered if index else row.checkState(0)) == Qt.Checked:
+                packages.append(key)
+            if index == 1:
+                allowlist.append(key)
+            elif index == 2:
+                blocklist.append(key)
+            elif index == 3:
+                excluded.append(key)
+        return Profile(
+            name="Automatic preview", packages=tuple(packages),
+            folders=tuple(name for name, widget in self.folders.items() if widget.isChecked()),
+            allowlist=tuple(allowlist), blocklist=tuple(blocklist), excluded=tuple(excluded),
+            restrict=self.restrict.isChecked(), auto_kiss=self._auto_kiss,
+            **{key: widget.isChecked() for key, widget in self.operations.items()})
+
+    def _update_kiss(self):
+        profile = self._profile_from_controls()
+        self.auto_kiss.blockSignals(True)
+        self.auto_kiss.setChecked(profile.automatic_kiss)
+        self.auto_kiss.blockSignals(False)
+        self.auto_kiss.setEnabled(profile.guest)
+        self.kiss_reset.setVisible(self._auto_kiss is not None)
+
+        if not profile.guest:
+            detail = "KISS is off while guest cleanup is disabled."
+            if self._auto_kiss is not None:
+                if self._auto_kiss:
+                    detail += " The manual choice will apply when a guest operation is selected."
+                else:
+                    detail += " The manual choice is off."
+            else:
+                detail += " Automatic rules resume when guest cleanup is enabled."
+        elif self._auto_kiss is None:
+            if "com.uncube.launcher3" in profile.selected:
+                detail = ("Automatic rules enable KISS because com.uncube.launcher3 is "
+                          "selected for removal.")
+            else:
+                detail = ("Automatic rules enable KISS when com.uncube.launcher3 is "
+                          "selected for removal.")
+        else:
+            detail = "Manual choice: KISS is " + ("enabled." if self._auto_kiss else "disabled.")
+            detail += " Use automatic rules to follow package and operation changes again."
+        self.kiss_note.setText(
+            detail + " A working third-party Home app already set as default is kept.")
+
+    def _set_manual_kiss(self, checked):
+        self._auto_kiss = bool(checked)
+        self._update_kiss()
+
+    def _use_automatic_kiss(self):
+        self._auto_kiss = None
+        self._update_kiss()
+
     def finish(self, save):
         def keys(index):
             return tuple(k for k, (_, policy) in self.choices.items() if policy.currentIndex() == index)
@@ -148,6 +246,7 @@ class ProfileEditor(QDialog):
                 folders=tuple(k for k, widget in self.folders.items() if widget.isChecked()),
                 allowlist=keys(1), blocklist=keys(2), excluded=keys(3),
                 restrict=self.restrict.isChecked(),
+                auto_kiss=self._auto_kiss,
                 **{k: widget.isChecked() for k, widget in self.operations.items()})
         except ValueError as exc:
             self.error.setText(str(exc))
@@ -170,6 +269,9 @@ def _review(plan):
     html = []
     for item in plan.items:
         html.append(f"<h3>{escape(item.instance.label)}</h3>")
+        if getattr(item, "home_issue", ""):
+            html.append("<p><b>Home replacement skipped.</b> "
+                        + escape(item.home_issue) + "</p>")
         if item.checks:
             html.append("<p>" + _lines(item.checks) + "</p>")
         if item.blocked:
