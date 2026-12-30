@@ -51,7 +51,7 @@ jobs:
           print(f"Python {sys.version.split()[0]} on {platform.machine()}")
           PY
           git merge-base --is-ancestor "$APP_BASELINE" "$GITHUB_SHA"
-          expected=$(printf '%s\n' .github/workflows/macos-arm64.yml tests/test_debloat_guest.py tools/build_macos_app.sh tools/macos_tls.py tools/verify_macos_app.py | sort)
+          expected=$(printf '%s\n' .github/workflows/macos-arm64.yml tests/test_debloat_guest.py tests/test_macos_packaged_kiss.py tools/build_macos_app.sh tools/macos_tls.py tools/verify_macos_app.py | sort)
           actual=$(git diff --name-only "$APP_BASELINE" "$GITHUB_SHA" | sort)
           test "$actual" = "$expected" || {
             echo 'The application tree must remain byte-identical to the approved baseline.' >&2
@@ -81,7 +81,7 @@ jobs:
         shell: bash
         run: PYTHON="$(command -v python)" bash ./tools/build_macos_app.sh
 
-      - name: Verify the zipped application
+      - name: Verify packaged TLS and live KISS download
         shell: bash
         run: |
           set -euo pipefail
@@ -90,7 +90,7 @@ jobs:
           ditto -x -k "$zip" "$verify_root"
           app="$verify_root/BlueStacksRootGUI.app"
           test -d "$app"
-          python tools/verify_macos_app.py "$app"
+          python tools/verify_macos_app.py "$app" --live-kiss
           zip_sha="$(shasum -a 256 "$zip" | awk '{print $1}')"
           zip_bytes="$(stat -f%z "$zip")"
           python_version="$(python --version 2>&1)"
@@ -102,6 +102,7 @@ jobs:
             printf 'Architecture: %s\n' "$(uname -m)"
             printf 'Python: %s\n' "$python_version"
             printf 'Archive: BlueStacksRootGUI-macOS.zip (%s bytes)\n' "$zip_bytes"
+            printf 'Packaged TLS and live KISS download: passed\n'
             printf 'SHA-256: %s\n' "$zip_sha"
           } >> "$GITHUB_STEP_SUMMARY"
 

@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Verify an unpacked Apple Silicon app bundle without contacting the network."""
+"""Verify an extracted Apple Silicon app; network checks require --live-kiss."""
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import plistlib
+import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,6 +20,22 @@ _BUNDLE_ID = "com.robthepcguy.bluestacksrootgui"
 _START_MARKER = "Initializing BlueStacks paths and instances..."
 _FATAL_MARKER = "Fatal error during startup"
 _SYSTEM_ROOTS = ("/System/", "/usr/lib/")
+_KISS_PACKAGE = "fr.neamar.kiss"
+_KISS_SIGNER = "ec038e5b12c9fb8df23b5ecc1f71dd251bc503b30cec8d58a00cfae2c31abf1b"
+_KISS_RECEIPT = "bsrootgui-live-kiss-receipt.json"
+_KISS_RECEIPT_LIMIT = 512
+_KISS_APK_LIMIT = 256 * 1024 * 1024
+_KISS_CHECK_TIMEOUT = 420
+_KISS_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z")
+_KISS_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_KISS_FAILURES = {
+    10: "packaged TLS trust",
+    11: "frozen runtime",
+    12: "signed metadata or identity",
+    13: "Android compatibility",
+    14: "network download or signed-byte verification",
+    15: "private receipt creation",
+}
 
 
 class VerifyError(RuntimeError):
@@ -130,6 +149,69 @@ def _verify_packaged_tls(executable: Path) -> None:
         raise VerifyError("The packaged TLS diagnostic failed.")
 
 
+def _read_kiss_receipt(path: Path, root: Path) -> dict:
+    try:
+        if path.is_symlink() or path.resolve(strict=True).parent != root:
+            raise VerifyError("The packaged KISS receipt path is unsafe.")
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _KISS_RECEIPT_LIMIT:
+            raise VerifyError("The packaged KISS receipt is not a bounded regular file.")
+        with path.open("rb") as source:
+            raw = source.read(_KISS_RECEIPT_LIMIT + 1)
+        if len(raw) > _KISS_RECEIPT_LIMIT:
+            raise VerifyError("The packaged KISS receipt exceeds its size limit.")
+        receipt = json.loads(raw.decode("utf-8"))
+    except VerifyError:
+        raise
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise VerifyError("The packaged KISS receipt is missing or malformed.") from exc
+
+    if (type(receipt) is not dict
+            or set(receipt) != {"schema", "package", "version", "digest", "signer", "bytes"}
+            or type(receipt.get("schema")) is not int or receipt["schema"] != 1
+            or receipt.get("package") != _KISS_PACKAGE
+            or not isinstance(receipt.get("version"), str)
+            or not _KISS_VERSION.fullmatch(receipt["version"])
+            or not isinstance(receipt.get("digest"), str)
+            or not _KISS_DIGEST.fullmatch(receipt["digest"])
+            or receipt.get("signer") != _KISS_SIGNER
+            or type(receipt.get("bytes")) is not int
+            or not 0 < receipt["bytes"] <= _KISS_APK_LIMIT):
+        raise VerifyError("The packaged KISS receipt failed identity or size validation.")
+    return receipt
+
+
+def _verify_packaged_kiss(executable: Path) -> dict:
+    try:
+        with tempfile.TemporaryDirectory(prefix="bsrootgui-live-kiss-") as temporary:
+            base = Path(temporary).resolve(strict=True)
+            home, tmp = base / "home", base / "tmp"
+            home.mkdir(mode=0o700)
+            tmp.mkdir(mode=0o700)
+            tmp = tmp.resolve(strict=True)
+            if stat.S_IMODE(tmp.stat().st_mode) & 0o077:
+                raise VerifyError("The packaged KISS checker temp directory is not private.")
+            env = {
+                "HOME": str(home), "TMPDIR": str(tmp), "TMP": str(tmp), "TEMP": str(tmp),
+                "QT_QPA_PLATFORM": "offscreen", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            }
+            result = subprocess.run(
+                [str(executable), "--verify-packaged-kiss"], cwd=str(tmp), env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=_KISS_CHECK_TIMEOUT, check=False,
+            )
+            if result.returncode:
+                reason = _KISS_FAILURES.get(result.returncode, "runtime failure")
+                raise VerifyError(f"Packaged live KISS verification failed: {reason}.")
+            return _read_kiss_receipt(tmp / _KISS_RECEIPT, tmp)
+    except VerifyError:
+        raise
+    except subprocess.TimeoutExpired as exc:
+        raise VerifyError("Packaged live KISS verification timed out.") from exc
+    except OSError as exc:
+        raise VerifyError("Packaged live KISS verification could not complete.") from exc
+
+
 def _read_log(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="replace")
@@ -200,7 +282,7 @@ def _launch_smoke(executable: Path) -> None:
         raise VerifyError("The private smoke-test temporary directory failed.") from exc
 
 
-def verify(app_path: str) -> None:
+def verify(app_path: str, *, live_kiss: bool = False) -> dict | None:
     if platform.system() != "Darwin" or platform.machine().lower() != "arm64":
         raise VerifyError("Run this checker with native Apple Silicon macOS Python.")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -231,18 +313,34 @@ def verify(app_path: str) -> None:
     _native_checks(root, executable, frameworks)
     _verify_packaged_tls(executable)
     _launch_smoke(executable)
+    if live_kiss:
+        return _verify_packaged_kiss(executable)
+    return None
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("app", help="path to the extracted BlueStacksRootGUI.app")
+    parser.add_argument(
+        "--live-kiss", action="store_true",
+        help="download and verify the latest signed KISS release for Android 33 arm64",
+    )
     args = parser.parse_args()
     try:
-        verify(args.app)
+        receipt = verify(args.app, live_kiss=args.live_kiss)
     except VerifyError as exc:
         print(f"macOS app verification failed: {exc}", file=sys.stderr)
         return 1
+    if args.live_kiss and receipt is None:
+        print("macOS app verification failed: live KISS receipt was not returned.", file=sys.stderr)
+        return 1
     print("macOS app verification passed.")
+    if receipt is not None:
+        print(
+            "Packaged automatic KISS download verified: "
+            f"{receipt['package']} {receipt['version']}, {receipt['bytes']} bytes, "
+            f"APK SHA-256 {receipt['digest']}, signer SHA-256 {receipt['signer']}."
+        )
     return 0
 
 
