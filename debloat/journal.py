@@ -1,6 +1,7 @@
 """Write-ahead recovery records, kept apart from portable cleanup profiles."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass
@@ -61,11 +62,19 @@ class Record:
     def validate(self) -> None:
         if (not re.fullmatch(r"[0-9a-f]{32}", self.operation)
                 or self.state not in ("pending", "prepared", "complete", "recovering", "restored")
-                or not isinstance(self.steps, list) or len(self.steps) > len(CATALOG) + len(FOLDERS) + 3
+                or not isinstance(self.steps, list) or not self.steps
+                or len(self.steps) > len(CATALOG) + len(FOLDERS) + 3
                 or not isinstance(self.affected, tuple) or self.instance not in self.affected
                 or not all(isinstance(k, str) and k for k in (*self.affected, self.identity))
+                or len(set(self.affected)) != len(self.affected)
                 or len({(s.kind, s.target) for s in self.steps}) != len(self.steps)):
             raise ValueError("Invalid cleanup recovery record.")
+        # Preparation is always journaled on its own. A mixed record could
+        # undo a shared switch while recovering an unrelated file backup.
+        preparation = any(step.kind == "prepare" for step in self.steps)
+        if ((preparation and (len(self.steps) != 1 or self.state == "complete"))
+                or (not preparation and (self.state == "prepared" or self.affected != (self.instance,)))):
+            raise ValueError("Invalid preparation scope in cleanup recovery record.")
         datetime.fromisoformat(self.created)
         for step in self.steps:
             step.snapshot()
@@ -87,7 +96,11 @@ class Journal:
         self._check()
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self.directory / (record.operation + ".json")
-        write_atomic(path, json.dumps({"version": 1, **asdict(record)}, allow_nan=False))
+        payload = json.dumps(asdict(record), sort_keys=True, allow_nan=False)
+        write_atomic(path, json.dumps({
+            "version": 1, "record": payload,
+            "sha256": hashlib.sha256(payload.encode()).hexdigest(),
+        }))
 
     def records(self) -> list[Record]:
         self._check()
@@ -100,8 +113,14 @@ class Journal:
             try:
                 if path.is_symlink() or not path.is_file():
                     raise ValueError("Invalid file.")
-                obj = json.loads(path.read_text(encoding="utf-8"))
-                if obj.pop("version") != 1 or not isinstance(obj["affected"], list):
+                wrapper = json.loads(path.read_text(encoding="utf-8"))
+                payload = wrapper["record"]
+                if (set(wrapper) != {"version", "record", "sha256"}
+                        or type(wrapper["version"]) is not int or wrapper["version"] != 1
+                        or hashlib.sha256(payload.encode()).hexdigest() != wrapper["sha256"]):
+                    raise ValueError("Corrupt recovery data.")
+                obj = json.loads(payload)
+                if not isinstance(obj["affected"], list):
                     raise ValueError("Invalid format.")
                 obj["affected"] = tuple(obj["affected"])
                 obj["steps"] = [Step(**step) for step in obj["steps"]]

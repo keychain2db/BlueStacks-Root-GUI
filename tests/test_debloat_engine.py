@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 from debloat.engine import Engine, Instance, Readiness
-from debloat.journal import Journal, Step
+from debloat.journal import Journal, Record, Step
 from debloat.model import CATALOG, ESSENTIAL, FOLDERS
 from debloat.profiles import Profile
 
@@ -350,6 +350,30 @@ def test_corrupt_journal_blocks_new_work_and_unknown_actions(setup):
         engine.preview(("Games",), _profile())
     with pytest.raises(ValueError, match="Invalid cleanup step"):
         Step.create("folder", "..", {}, "unsafe")
+    assert not platform.events
+
+
+@pytest.mark.parametrize("case", ["empty", "duplicate-scope", "mixed", "wrong-state", "shared-files"])
+def test_invalid_recovery_scope_is_rejected_before_writing(setup, case):
+    engine, platform = setup
+    work = platform.sessions["Work"].instance
+    record = Record.start(work.key, work.identity, (work.key,))
+    prepare = Step.create("prepare", "Work", {}, "Start")
+    folder = Step.create("folder", "Flyers", {}, "Backup")
+    if case == "duplicate-scope":
+        record.affected = ("Work", "Work")
+        record.steps = [prepare]
+    elif case == "mixed":
+        record.steps = [prepare, folder]
+    elif case == "wrong-state":
+        record.steps = [folder]
+        record.state = "prepared"
+    elif case == "shared-files":
+        record.steps = [folder]
+        record.affected = ("Work", "Games")
+    with pytest.raises(ValueError, match="recovery record"):
+        engine.journal.save(record)
+    assert not engine.journal.directory.exists()
     assert not platform.events
 
 
