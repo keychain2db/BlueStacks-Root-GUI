@@ -1,6 +1,7 @@
 """Engine decisions with controlled inventories, failure points and journal restarts."""
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
 import pytest
@@ -28,6 +29,8 @@ class FakeSession:
     def check(self, profile):
         if self.fail_check:
             raise RuntimeError(self.fail_check)
+        if profile is None and self.instance.key in self.changes:
+            return replace(self.checks, running=False)
         return self.checks
 
     def package(self, package, profile):
@@ -42,9 +45,13 @@ class FakeSession:
                            "Verify that the replacement opens.")
 
     def folder(self, name, restrict):
-        return self.folders.get(name, {"exists": True, "empty": False, "restricted": False})
+        return {"supported": True, **self.folders.get(
+            name, {"exists": True, "empty": False, "restricted": False})}
 
-    def apply(self, step, operation):
+    def apply(self, step, operation, *, local_apk=""):
+        if local_apk:
+            assert step.kind == "home"
+            self.chosen_apk = local_apk
         self.events.append((self.instance.key, "apply", step.target))
         self.changes.add(step.target)
         if step.target == self.fail_at:
@@ -52,6 +59,9 @@ class FakeSession:
                 raise KeyboardInterrupt
             raise RuntimeError("backup or verification failed")
         return self.registration if step.kind == "package" else ""
+
+    def review_preparation(self, step, affected):
+        return step, affected
 
     def restore(self, step, operation):
         self.events.append((self.instance.key, "undo", step.target))
@@ -179,6 +189,74 @@ def test_preparation_requires_fresh_preview_and_restores_after_failure(setup):
     assert all(r.state == "restored" for r in engine.journal.records())
 
 
+def test_cancel_preparation_leaves_previous_completed_work_untouched(setup):
+    engine, platform = setup
+    engine.execute(engine.preview(("Work",), _profile()))
+    work = platform.sessions["Work"]
+    completed = set(work.changes)
+    _needs_preparation(work, "Work")
+    assert engine.execute(engine.preview(("Work",), _profile())).prepared == ("Work",)
+    assert engine.cancel_preparation(("Work",)).complete
+    assert work.changes == completed
+    assert not engine.cancel_preparation(("Work",)).results
+    assert engine.preview(("Work",), None).actionable
+
+
+@pytest.mark.parametrize("fail_restore", [False, True])
+def test_interruption_after_shared_preparation_restores_settings_last(setup, monkeypatch, fail_restore):
+    engine, platform = setup
+    work, games = (platform.sessions[k] for k in ("Work", "Games"))
+    keys = ("Work", "Games")
+    for session in (work, games):
+        _needs_preparation(session, *keys)
+    prepared = engine.execute(engine.preview(keys, _profile()))
+    assert prepared.prepared == keys
+    for session in (work, games):
+        session.checks = Readiness(("Ready",), True, session.instance.key)
+    work.interrupt = True
+    work.fail_at = ESSENTIAL[0]
+    with pytest.raises(KeyboardInterrupt):
+        engine.execute(engine.preview(keys, _profile()))
+
+    restarted = Engine(platform, Journal(engine.journal.directory))
+    assert not restarted.preview(("Work",), None).actionable
+    assert "Games" in restarted.preview(("Work",), None).items[0].blocked
+    review = restarted.preview(keys, None)
+    assert review.actionable
+    assert len(review.settings) == 1 and review.settings[0].affected == keys
+    assert review.items[0].steps[0].kind == "package"
+    restore = work.restore
+
+    def attempt(step, operation):
+        if fail_restore and step.kind == "package":
+            raise RuntimeError("Guest detached")
+        restore(step, operation)
+
+    monkeypatch.setattr(work, "restore", attempt)
+    result = restarted.execute(review)
+    assert result.retry == (("Work",) if fail_restore else ())
+    assert result.results[1].status == "Restored"
+    assert "Temporary ADB" not in work.changes
+    assert (ESSENTIAL[0] in work.changes) == fail_restore
+    assert platform.events[-1] == ("Work", "undo", "Temporary ADB")
+    assert all(r.state == "restored" for r in engine.journal.records() if r.steps[0].kind == "prepare")
+
+
+def test_confirmed_cleanup_cannot_unwind_an_unseen_preparation(setup):
+    engine, platform = setup
+    work = platform.sessions["Work"]
+    plan = engine.preview(("Work",), _profile())
+    original = work.checks
+    _needs_preparation(work, "Work")
+    assert engine.execute(engine.preview(("Work",), _profile())).prepared == ("Work",)
+    work.checks = original
+    result = engine.execute(plan)
+    assert result.retry == ("Work",)
+    assert work.changes == {"Temporary ADB"}
+    assert engine.execute(engine.preview(("Work",), None)).complete
+    assert not work.changes
+
+
 def test_stale_confirmation_and_retry_do_not_repeat_completed_removals(setup):
     engine, platform = setup
     plan = engine.preview(("Work", "Games"), _profile())
@@ -190,6 +268,16 @@ def test_stale_confirmation_and_retry_do_not_repeat_completed_removals(setup):
     assert engine.execute(engine.preview(result.retry, _profile())).complete
     assert not engine.preview(("Work", "Games"), _profile()).actionable
     assert platform.events.count(("Work", "apply", ESSENTIAL[0])) == 1
+
+
+def test_local_file_is_bound_to_home_and_never_written_to_journal(setup):
+    engine, platform = setup
+    session = platform.sessions["Work"]
+    plan = engine.preview(("Work",), Profile.extended(), "private-local-launcher.apk")
+    assert engine.execute(plan).complete
+    assert session.chosen_apk == plan.local_apk
+    record = next(engine.journal.directory.glob("*.json"))
+    assert plan.local_apk not in record.read_text(encoding="utf-8")
 
 
 def test_failed_home_switch_stops_before_touching_old_launcher(setup):
@@ -263,6 +351,44 @@ def test_corrupt_journal_blocks_new_work_and_unknown_actions(setup):
     with pytest.raises(ValueError, match="Invalid cleanup step"):
         Step.create("folder", "..", {}, "unsafe")
     assert not platform.events
+
+
+def test_well_formed_but_corrupt_backup_record_stops_before_recovery(setup):
+    engine, platform = setup
+    assert engine.execute(engine.preview(("Work",), _profile())).complete
+    path = next(engine.journal.directory.glob("*.json"))
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    envelope["record"] = envelope["record"].replace("Work", "Games")
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+    before = list(platform.events)
+    with pytest.raises(ValueError, match="Unreadable recovery"):
+        engine.preview(("Games",), None)
+    assert platform.events == before
+
+
+@pytest.mark.parametrize("reason", ["extended_acl", "explicit_acl", "null_dacl", "acl_inspection_failed"])
+def test_unsupported_permissions_block_before_shutdown_or_guest_writes(setup, reason):
+    engine, platform = setup
+    platform.sessions["Games"].folders["Flyers"] = {
+        "exists": True, "empty": False, "restricted": False, "supported": False,
+        "support_reason": reason}
+    plan = engine.preview(("Games", "Work"), _profile(folders=("Flyers",)))
+    assert not plan.items[0].ready and "Exclude this folder" in plan.items[0].blocked
+    assert plan.items[1].ready
+    report = engine.execute(plan)
+    assert report.retry == ("Games",)
+    assert all(key == "Work" for key, _, _ in platform.events)
+
+
+def test_noop_folder_needs_no_permissions_change(setup):
+    engine, platform = setup
+    platform.sessions["Games"].folders["Flyers"] = {
+        "exists": True, "empty": True, "restricted": False, "supported": False,
+        "support_reason": "extended_acl"}
+    plan = engine.preview(("Games",), _profile(folders=("Flyers",)))
+    assert plan.actionable
+    assert not any(s.kind == "folder" for s in plan.items[0].steps)
+    assert any("already matches" in s for s in plan.items[0].skipped)
 
 
 def test_no_mutation_when_journal_write_fails(setup, monkeypatch):
