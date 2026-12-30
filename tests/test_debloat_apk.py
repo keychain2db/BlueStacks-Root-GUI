@@ -57,6 +57,38 @@ def test_local_metadata_and_pinned_bytes(local):
             pytest.fail("changed file cannot be installed")
 
 
+def test_saved_newer_kiss_matches_signed_metadata_without_sdk_tools(tmp_path, monkeypatch):
+    content = b"synthetic newer F-Droid KISS"
+    digest = hashlib.sha256(content).hexdigest()
+    path = tmp_path / "KISS-3.31.0.apk"
+    path.write_bytes(content)
+    info = replace(apk.KISS, version="3.31.0", digest=digest)
+    release = apk.fdroid.Release(info.package, info.version, 234, info.min_sdk, None,
+                                 digest, info.signer, (), "fr.neamar.kiss_234.apk",
+                                 len(content))
+    monkeypatch.setattr(apk, "_tools", lambda: (_ for _ in ()).throw(
+        apk.ApkToolsUnavailableError("Android SDK Build Tools and Java are unavailable.")))
+    matched = []
+
+    def lookup(local_digest, expected_signer, **_kwargs):
+        matched.append((local_digest, expected_signer))
+        return release if local_digest == digest else None
+
+    monkeypatch.setattr(apk.fdroid, "release_by_digest", lookup)
+    assert apk.inspect_apk(path, 33, ()) == info
+    assert matched == [(digest, apk.KISS.signer)]
+
+
+def test_unmatched_saved_apk_reports_sdk_requirement_when_offline(tmp_path, monkeypatch):
+    path = tmp_path / "unverified.apk"
+    path.write_bytes(b"not a signed F-Droid KISS release")
+    monkeypatch.setattr(apk, "_tools", lambda: (_ for _ in ()).throw(
+        apk.ApkToolsUnavailableError("Android SDK Build Tools and Java are unavailable.")))
+    monkeypatch.setattr(apk.fdroid, "release_by_digest", lambda *_args, **_kwargs: None)
+    with pytest.raises(apk.ApkToolsUnavailableError, match="Android SDK Build Tools"):
+        apk.inspect_apk(path, 33, ())
+
+
 def test_incompatible_android_or_cpu_and_missing_metadata(local):
     path, responses = local
     with pytest.raises(RuntimeError, match="incompatible"):
@@ -110,30 +142,33 @@ def test_reject_unverified_signer_and_mismatched_intent_filters(local):
         apk.inspect_apk(path, 33, ("arm64-v8a",))
 
 
-def test_pinned_download_source_digest_and_no_overwrite(tmp_path, monkeypatch):
+def test_reviewed_dynamic_download_returns_identity_and_refuses_overwrite(tmp_path, monkeypatch):
     content = b"pinned bytes"
     expected = hashlib.sha256(content).hexdigest()
-    monkeypatch.setattr(apk, "KISS", replace(apk.KISS, digest=expected))
+    info = replace(apk.KISS, version="3.31.0", digest=expected)
+    release = apk.fdroid.Release(info.package, info.version, 234, info.min_sdk, None,
+                                 expected, info.signer, (), "fr.neamar.kiss_234.apk",
+                                 len(content))
     target = tmp_path / "KISS.apk"
 
-    def fake_download(url, dest, expected_sha256, **kwargs):
-        assert url == "https://f-droid.org/repo/fr.neamar.kiss_233.apk"
-        assert expected_sha256 == expected
-        apk.Path(dest).write_bytes(content)
+    monkeypatch.setattr(apk.fdroid, "release_for_info", lambda *_a, **_k: release)
+    monkeypatch.setattr(apk.fdroid, "download_release",
+                        lambda _release, dest, **_kwargs: apk.Path(dest).write_bytes(content))
 
-    monkeypatch.setattr(apk, "fetch_verified", fake_download)
-    apk.download_kiss(target)
-    assert apk.inspect_apk(target, 21, ()) == apk.KISS
-    with pytest.raises(RuntimeError, match="incompatible"):
-        apk.inspect_apk(target, 19, ())
+    assert apk.download_kiss(target, info) == info
+    assert target.read_bytes() == content
     with pytest.raises(FileExistsError):
-        apk.download_kiss(target)
+        apk.download_kiss(target, info)
     assert target.read_bytes() == content
 
 
 def test_wrong_download_never_becomes_installable(tmp_path, monkeypatch):
-    monkeypatch.setattr(apk, "fetch_verified",
-                        lambda url, dest, *args, **kw: apk.Path(dest).write_bytes(b"incorrect"))
-    with pytest.raises(RuntimeError, match="verification failed"):
-        apk.download_kiss(tmp_path / "KISS.apk")
+    release = apk.fdroid.Release(apk.KISS.package, apk.KISS.version, 233,
+                                 apk.KISS.min_sdk, None, apk.KISS.digest, apk.KISS.signer,
+                                 (), "fr.neamar.kiss_233.apk", 12)
+    monkeypatch.setattr(apk.fdroid, "release_for_info", lambda *_a, **_k: release)
+    monkeypatch.setattr(apk.fdroid, "download_release",
+                        lambda _release, dest, **_kwargs: apk.Path(dest).write_bytes(b"incorrect"))
+    with pytest.raises(apk.fdroid.SignatureError, match="signed metadata"):
+        apk.download_kiss(tmp_path / "KISS.apk", apk.KISS)
     assert not list(tmp_path.iterdir())

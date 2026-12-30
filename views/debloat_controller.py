@@ -1,13 +1,16 @@
 """Drive the shared engine from Privacy using the window's existing async runner."""
 from __future__ import annotations
 
+import errno
+import ssl
 from collections import Counter
+from urllib.error import HTTPError, URLError
 from pathlib import Path
 
 from PyQt5.QtCore import QStandardPaths
 from PyQt5.QtWidgets import QDialog, QFileDialog, QMessageBox
 
-from debloat.apk import KISS, download_kiss
+from debloat.apk import download_kiss
 from debloat.engine import Engine, Outcome, Report
 from debloat.journal import Journal
 from debloat.platforms import native_adapter
@@ -19,6 +22,30 @@ from views.progress import StepReporter
 def _summary(report):
     totals = Counter(row.status for row in report.results)
     return "  /  ".join(f"{key} {count}" for key, count in totals.items()) or "No changes needed."
+
+
+def _failure(exc):
+    """Return actionable, path-free text to both status labels."""
+    if isinstance(exc, HTTPError):
+        return f"F-Droid returned HTTP {exc.code}. Retry later or choose a verified local APK."
+    if isinstance(exc, URLError):
+        exc = exc.reason
+    if isinstance(exc, ssl.SSLError):
+        return "F-Droid certificate verification failed. Check the system clock and secure connection."
+    if isinstance(exc, TimeoutError):
+        return "The connection timed out. Check your network and retry."
+    if isinstance(exc, PermissionError):
+        return "Permission denied. Check access to the selected folder or choose a writable location."
+    if isinstance(exc, FileExistsError):
+        return "Choose a new filename. Existing APKs are preserved."
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        return "There is not enough free space. Free up space in the destination and retry."
+    if isinstance(exc, (ConnectionError, OSError)) and getattr(exc, "filename", None) is None:
+        return "Could not connect to F-Droid. Check the network or use a verified local APK."
+    if isinstance(exc, (RuntimeError, ValueError)) and str(exc).strip():
+        return " ".join(str(exc).split())[:400]
+    return (f"Could not complete this step ({type(exc).__name__}). "
+            "Check access and available space, then retry.")
 
 
 class DebloatController:
@@ -100,7 +127,7 @@ class DebloatController:
 
     def get_kiss(self):
         path, _ = QFileDialog.getSaveFileName(
-            self.window, "Download verified KISS from F-Droid", f"KISS-{KISS.version}.apk",
+            self.window, "Download verified KISS from F-Droid", "KISS-Launcher.apk",
             "New Android APK (*.apk)")
         if not path:
             return
@@ -109,16 +136,16 @@ class DebloatController:
             return
 
         def save(progress):
-            progress("Downloading the selected KISS release from F-Droid…")
-            download_kiss(Path(path))
-            progress("KISS download verified.")
-            return path
+            progress("Checking the latest stable KISS release from F-Droid…")
+            info = download_kiss(Path(path), progress=progress)
+            progress(f"KISS {info.version} download verified.")
+            return info.version
 
-        def ready(value):
-            self.section.set_local_apk(value)
-            self.section.show_status("KISS verified. Preview the local file to review its signer before installation.")
+        def ready(version):
+            self.section.set_local_apk(path)
+            self.section.show_status(f"KISS {version} verified. Preview to confirm compatibility with each player.")
 
-        self._background(save, "Downloading and verifying KISS…", ready, expected=2)
+        self._background(save, "Downloading and verifying KISS…", ready, expected=12)
 
     def retry(self):
         failed = self.section.retry_keys()
@@ -135,10 +162,9 @@ class DebloatController:
                 progress(message, 0)
                 value = work(StepReporter(progress, expected))
             except Exception as exc:
-                detail = (str(exc) if isinstance(exc, (RuntimeError, ValueError))
-                          else "Could not complete this step. Check local access and try again.")
+                detail = _failure(exc)
                 result.append((False, detail))
-                return False, "The operation needs attention."
+                return False, detail
             result.append((True, value))
             if isinstance(value, Report):
                 return not bool(value.retry), _summary(value)

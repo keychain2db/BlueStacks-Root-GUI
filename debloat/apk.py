@@ -16,13 +16,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from constants import DEBLOAT_MAX_APK_BYTES
-from payload_fetch import fetch_verified, sha256_file
+from payload_fetch import sha256_file
 
+from . import fdroid
 from .model import CATALOG
 
 PACKAGE_ID = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+")
 _MAX_APK = DEBLOAT_MAX_APK_BYTES
-_URL = "https://f-droid.org/repo/fr.neamar.kiss_233.apk"
+
+
+class ApkToolsUnavailableError(RuntimeError):
+    """Android SDK tools are required to inspect an arbitrary local APK."""
 
 
 @dataclass(frozen=True)
@@ -33,6 +37,7 @@ class Apk:
     digest: str
     signer: str
     abis: tuple[str, ...] = ()
+    max_sdk: int | None = None
 
 
 # F-Droid entry.jar -> index-v2.json -> fr.neamar.kiss, version code 233.
@@ -62,8 +67,10 @@ def _tools() -> tuple[Path, Path, Path]:
             signer = version / "lib" / "apksigner.jar"
             if aapt.is_file() and signer.is_file():
                 return aapt, java, signer
-    raise RuntimeError("Local launcher verification requires Android SDK Build Tools and Java. "
-                       "The pinned KISS APK can be verified without them.")
+    raise ApkToolsUnavailableError(
+        "Local APK inspection requires Android SDK Build Tools and Java. "
+        "A saved KISS APK can be matched to the signed F-Droid index when online."
+    )
 
 
 def _run(*args) -> str:
@@ -139,14 +146,18 @@ def _local(path: Path, digest: str, sdk: int) -> Apk:
     if maximum and sdk > int(maximum[1]):
         raise RuntimeError("This launcher requires an older Android version.")
     package = identity[1]
-    if protected_package(package):
-        raise RuntimeError("Choose a launcher outside the protected and cleanup packages.")
     if package == KISS.package and fingerprints[0].lower() != KISS.signer:
         raise RuntimeError("This KISS signer conflicts with the verified F-Droid signer.")
+    # Newer F-Droid KISS versions are not all compiled into the static legacy
+    # digest. A saved local copy remains reviewable after restart only when
+    # Android's signing verifier confirms the pinned F-Droid certificate.
+    if protected_package(package) and package != KISS.package:
+        raise RuntimeError("Choose a launcher outside the protected and cleanup packages.")
     if not _home_filter(_run(aapt, "dump", "xmltree", path, "AndroidManifest.xml")):
         raise RuntimeError("The selected APK does not declare a Home activity.")
     return Apk(package, identity[2], int(minimum[1]), digest, fingerprints[0].lower(),
-               tuple(re.findall(r"'([^']+)'", native[1])) if native else ())
+               tuple(re.findall(r"'([^']+)'", native[1])) if native else (),
+               int(maximum[1]) if maximum else None)
 
 
 def inspect_apk(path: Path, sdk: int, abis: tuple[str, ...]) -> Apk:
@@ -154,28 +165,87 @@ def inspect_apk(path: Path, sdk: int, abis: tuple[str, ...]) -> Apk:
             or path.suffix.lower() != ".apk" or not 0 < path.stat().st_size <= _MAX_APK):
         raise ValueError("Choose a regular local APK file up to 256 MiB.")
     digest = sha256_file(str(path))
-    info = KISS if digest == KISS.digest else _local(path, digest, sdk)
-    if sdk < info.min_sdk or (info.abis and set(abis).isdisjoint(info.abis)):
+    if digest == KISS.digest:
+        info = KISS
+    else:
+        try:
+            info = _local(path, digest, sdk)
+        except ApkToolsUnavailableError as tools_error:
+            try:
+                release = fdroid.release_by_digest(digest, KISS.signer)
+            except fdroid.DownloadError as network_error:
+                raise ApkToolsUnavailableError(
+                    "This local APK cannot be matched to signed F-Droid KISS metadata offline. "
+                    "Reconnect and retry, or install Android SDK Build Tools and Java to inspect "
+                    "an arbitrary local APK."
+                ) from network_error
+            if release is None:
+                raise tools_error
+            info = _release_info(release)
+    if (sdk < info.min_sdk or (info.max_sdk is not None and sdk > info.max_sdk)
+            or (info.abis and set(abis).isdisjoint(info.abis))):
         raise RuntimeError("This launcher is incompatible with the Android version or CPU.")
     if sha256_file(str(path)) != info.digest:
         raise RuntimeError("The launcher changed during verification.")
     return info
 
 
-def download_kiss(destination: Path) -> None:
-    """Acquire only the pinned distribution. Refuse overwrites and verify the final copy."""
+def _release_info(release: fdroid.Release) -> Apk:
+    return Apk(release.package, release.version, release.min_sdk, release.digest,
+               release.signer, release.abis, release.max_sdk)
+
+
+def latest_kiss(sdk: int, abis: tuple[str, ...], progress=None,
+                cancelled=None) -> Apk:
+    """Resolve the newest compatible stable KISS from freshly verified F-Droid metadata."""
+    release = fdroid.latest_kiss(sdk, abis, KISS.signer,
+                                 progress=progress, cancelled=cancelled)
+    return _release_info(release)
+
+
+def download_kiss(destination: Path, info: Apk | None = None, progress=None,
+                  cancelled=None) -> Apk:
+    """Download a reviewed signed KISS release without overwriting a user file."""
     if not destination.is_absolute() or destination.suffix.lower() != ".apk":
         raise ValueError("Choose a new .apk file.")
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(destination)
+    if info is None:
+        release = fdroid.latest_stable_kiss(KISS.signer,
+                                            progress=progress, cancelled=cancelled)
+        info = _release_info(release)
+    elif not isinstance(info, Apk) or info.package != KISS.package:
+        raise ValueError("Choose a KISS release returned by latest_kiss().")
+    else:
+        release = fdroid.release_for_info(info, KISS.signer,
+                                          progress=progress, cancelled=cancelled)
     with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
         source = Path(directory) / "kiss.apk"
-        fetch_verified(_URL, str(source), KISS.digest, label="KISS Launcher")
-        if sha256_file(str(source)) != KISS.digest:
-            raise RuntimeError("KISS download verification failed.")
-        # Create exclusively so even a late path change cannot overwrite an existing file.
-        with destination.open("xb") as output, source.open("rb") as stream:
-            shutil.copyfileobj(stream, output)
-        if sha256_file(str(destination)) != KISS.digest:
-            raise RuntimeError("KISS verification failed after saving the download.")
+        fdroid.download_release(release, source, progress=progress, cancelled=cancelled)
+        created = False
+        identity = None
+        try:
+            with destination.open("xb") as output, source.open("rb") as stream:
+                created = True
+                identity = (os.fstat(output.fileno()).st_dev, os.fstat(output.fileno()).st_ino)
+                while chunk := stream.read(1 << 20):
+                    fdroid._check_cancelled(cancelled)
+                    output.write(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+            if (destination.stat().st_size != release.size
+                    or sha256_file(str(destination)) != release.digest):
+                raise fdroid.SignatureError("KISS did not match signed metadata after saving.")
+        except BaseException:
+            if created and identity is not None:
+                try:
+                    current = destination.stat()
+                    if (current.st_dev, current.st_ino) == identity:
+                        destination.unlink()
+                except OSError:
+                    pass
+            raise
+    return info
 
 
 @contextmanager

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QLabel, QProgressBar
 
 
@@ -53,6 +54,7 @@ class OperationProgressBar(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 4, 8, 4)
         self._label = QLabel("Ready")
+        self._label.setTextFormat(Qt.PlainText)
         # Status text can be a full sentence; wrap it so it never clips at the
         # window edge instead of running off to the right.
         self._label.setWordWrap(True)
