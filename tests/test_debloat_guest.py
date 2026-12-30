@@ -579,6 +579,10 @@ def test_posix_shim_template_is_valid_python():
 
 
 def _posix_guest_fixture(tmp: Path, package: Package):
+    # Resolve only the host-owned fixture root. POSIX temp aliases such as
+    # /var/... may be reported by readlink -f as /private/var/..., while
+    # guest paths must retain their original spelling for safety checks.
+    tmp = tmp.resolve(strict=True)
     root_data = tmp / "guest-volume"
     relative = package.directory.removeprefix("/data/")
     package_dir = root_data / relative
@@ -715,6 +719,44 @@ def test_posix_shell_apply_verify_restore_round_trip(selected):
         assert apk_path.stat().st_mode & 0o777 == apk_mode
         assert all(path.exists() for path in compiled_paths)
         assert not backup_dir.exists()
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or not Path("/bin/sh").is_file(),
+    reason="generated guest shell scripts need a local POSIX shell",
+)
+def test_posix_host_temp_alias_is_resolved_but_guest_symlinks_stay_protected(tmp_path):
+    package = CATALOG["com.bluestacks.piggy"]
+    host_alias = tmp_path.parent / f"{tmp_path.name}-host-alias"
+    host_alias.symlink_to(tmp_path, target_is_directory=True)
+    try:
+        root_data, package_dir, apk_path, _, _, _, shim_dir, mode_file = _posix_guest_fixture(
+            host_alias, package
+        )
+        assert root_data == tmp_path.resolve(strict=True) / "guest-volume"
+        shell = PosixGuestShell(root_data, apk_path, shim_dir, mode_file)
+        guest = GuestPackages(shell)
+
+        snapshot = guest.inspect(package, apk=True, compiled=False, data=False)
+        assert snapshot["status"] == "ready"
+        guest.apply(package, snapshot, _OPERATION)
+        assert "Package Manager still reports" in guest.verify(package, snapshot, _OPERATION)
+        guest.restore(package, snapshot, _OPERATION)
+        assert apk_path.is_file()
+
+        oat_dir = package_dir / "oat"
+        (oat_dir / "classes.dex").unlink()
+        oat_dir.rmdir()
+        target_dir = root_data / "nested-target"
+        target_dir.mkdir()
+        (target_dir / "classes.dex").write_bytes(b"synthetic compiled content")
+        oat_dir.symlink_to(target_dir, target_is_directory=True)
+
+        symlinked = guest.inspect(package, apk=False, compiled=True, data=False)
+        assert symlinked["status"] == "protected"
+        assert package.directory + "/oat" in symlinked["unsafe"]
+    finally:
+        host_alias.unlink()
 
 
 @pytest.mark.skipif(
