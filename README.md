@@ -175,11 +175,13 @@ This page exists because BlueStacks' own file picker hands Magisk an *"Invalid U
   <img src="docs/screenshots/privacy.png" width="660" alt="Privacy with the Debloating profile and instance checkboxes, global ad controls and the in-guest tracker block" />
 </p>
 
-**Debloating** lets you review optional apps and promotional folders for one or more instances. Select an instance, choose **Essential Debloat** or **Extended Debloat** and click **Preview cleanup**. Choose **Advanced** to edit individual targets or **Profiles** to save, import or export choices. A shared setting requires you to select every affected instance.
+**Debloating** starts with **Extended Debloat** and write restrictions on the selected promotional folders. Application data stays unchecked. Select the instances to review and click **Preview cleanup**. Choose **Essential Debloat** for a smaller selection, **Customize** for individual choices, or **Profiles** to save, import or export them. A shared setting requires you to select every affected instance.
 
-Review any temporary setup first, then check the exact file list before applying changes. App data and write restrictions are off by default. Backups stay on the same storage. **Restore backup** reviews recovery separately from the controls below.
+Extended Debloat keeps a working third-party Home. When needed, it can retrieve the latest compatible stable KISS Launcher from F-Droid, verify the download, install it and check that Android opens it as the default. The original launcher stays in place until the replacement works. On supported players the review can offer a reversible Launcher 3 setting to keep Home selected after a restart. Change the automatic choice in **Customize** or review a local APK.
 
-[See the cleanup guide](docs/debloating.md) for package eligibility, replacement Home apps, native permissions, recovery and current test coverage. Live BlueStacks 5 and Apple Silicon Air verification is still open.
+Check the temporary setup, file list and permission changes before applying. On Windows, the review identifies any zero-byte guard file used to keep BlueStacks from recreating the restricted Flyers folder. Backups stay on the same storage. **Restore backup** reviews recovery separately from the controls below.
+
+[See the cleanup guide](docs/debloating.md) for package eligibility, Home recovery, native permissions and tested platforms.
 
 The other two Privacy controls work independently.
 
@@ -267,6 +269,8 @@ brew install e2fsprogs
 ```
 
 Output lands in `dist/`. The Mac script copies Homebrew's `debugfs`/`e2fsck` and their libraries into the bundle, so the result runs on a Mac without Homebrew.
+
+Check **Privacy → Get KISS** in the packaged app as well as from source. Some Python distributions load extra TLS policy files at runtime. If your build requires one, include the distribution's original file at the expected bundle location and verify the download again. Keep certificate verification enabled.
 
 ## Rooting BlueStacks Air (Mac)
 
@@ -435,7 +439,7 @@ The tool also fingerprints the image, so after a BlueStacks update replaces it, 
   - `progress.py`: the progress bar and step percentages
   - `theme.py`: light and dark themes
   - `engine_rules.py`: patch-gating and update-revert logic, testable without Qt
-- `debloat/` contains the reusable cleanup planner, profiles, recovery journal, Windows and Air adapters, and host, Android and launcher operations.
+- `debloat/` contains the shared cleanup planner, profiles, recovery journal, Windows and Air adapters, and host and Android operations. `fdroid.py` and `apk.py` verify releases. `launcher.py` and `launcher3.py` manage Home selection and recovery.
 - `registry_handler.py`: the single detection entry point. Reads BlueStacks from the Windows registry, and delegates to `macos_locator.py` on Mac.
 - `config_handler.py`: reads and writes `bluestacks.conf`
 - `instance_handler.py`: `.bstk` files, launching, closing BlueStacks processes
@@ -454,7 +458,7 @@ The tool also fingerprints the image, so after a BlueStacks update replaces it, 
 
 ### Dependencies
 
-`requirements.txt`: PyQt5, psutil, and pywin32 (Windows only). On Mac from source, install e2fsprogs with Homebrew; the packaged apps bundle their own.
+`requirements.txt`: PyQt5, psutil, PGPy for F-Droid verification and pywin32 (Windows only). On Mac from source, install e2fsprogs with Homebrew; the packaged apps bundle their own.
 
 ### Updating the screenshots
 

@@ -9,7 +9,7 @@ import unicodedata
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
-from .model import CATALOG, ESSENTIAL, FOLDERS
+from .model import CATALOG, ESSENTIAL, FOLDERS, LAUNCHER3
 
 _VERSION = 2
 _MAX_SIZE = 32 * 1024
@@ -65,7 +65,7 @@ class Profile:
             return False
         if self.auto_kiss is not None:
             return self.auto_kiss
-        return "com.uncube.launcher3" in self.selected
+        return LAUNCHER3 in self.selected
 
     @property
     def selected(self) -> tuple[str, ...]:

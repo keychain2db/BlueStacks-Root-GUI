@@ -6,6 +6,8 @@ so each test pins the branch it means to exercise instead of inheriting the
 host's. That way the Windows path is still covered when the suite runs on a Mac
 (and vice versa), which is the whole point of having both.
 """
+import os
+
 import pytest
 
 import instance_handler as ih
@@ -32,6 +34,23 @@ def test_launch_instance_starts_hd_player_with_instance(tmp_path, monkeypatch, w
     ih.launch_instance(str(tmp_path), "Tiramisu64")
 
     assert calls and calls[0][:3] == [str(exe), "--instance", "Tiramisu64"]
+
+
+def test_windows_player_does_not_inherit_host_qt_or_python(tmp_path, monkeypatch, windows):
+    (tmp_path / "HD-Player.exe").touch()
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    monkeypatch.setenv("PATH", "unrelated-host-tools")
+    monkeypatch.setenv("PYTHONHOME", "embedded-runtime")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    calls = []
+    monkeypatch.setattr(ih.subprocess, "Popen", lambda args, **kwargs: calls.append(kwargs))
+    ih.launch_instance(str(tmp_path), "Nougat64")
+    opts, = calls
+    assert opts["cwd"] == str(tmp_path)
+    assert opts["env"]["PATH"].split(os.pathsep)[0] == str(tmp_path / "System32")
+    assert "unrelated-host-tools" not in opts["env"]["PATH"]
+    assert not {"QT_QPA_PLATFORM", "PYTHONHOME"}.intersection(opts["env"])
+    assert os.environ["QT_QPA_PLATFORM"] == "offscreen"
 
 
 def test_launch_instance_missing_player_raises(tmp_path, windows):

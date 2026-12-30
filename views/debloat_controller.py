@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import ssl
+from threading import Event
 from collections import Counter
 from urllib.error import HTTPError, URLError
 from pathlib import Path
@@ -12,6 +13,7 @@ from PyQt5.QtWidgets import QDialog, QFileDialog, QMessageBox
 
 from debloat.apk import download_kiss
 from debloat.engine import Engine, Outcome, Report
+from debloat.fdroid import CancelledError
 from debloat.journal import Journal
 from debloat.platforms import native_adapter
 from debloat.profiles import Profile, ProfileStore
@@ -58,6 +60,7 @@ class DebloatController:
         self._loaded = False
         self._engine = None
         self._retry_recovery = False
+        self._transfer_cancel_event = None
         section.preview_requested.connect(self.preview)
         section.retry_requested.connect(self.retry)
         section.edit_requested.connect(self.edit)
@@ -65,6 +68,7 @@ class DebloatController:
         section.export_requested.connect(self.export_profile)
         section.browse_requested.connect(self.browse)
         section.download_requested.connect(self.get_kiss)
+        section.cancel_transfer_requested.connect(self.cancel_transfer)
 
     def refresh(self):
         if not self._loaded and self.store:
@@ -137,7 +141,7 @@ class DebloatController:
 
         def save(progress):
             progress("Checking the latest stable KISS release from F-Droid…")
-            info = download_kiss(Path(path), progress=progress)
+            info = download_kiss(Path(path), progress=progress, cancelled=progress.cancelled)
             progress(f"KISS {info.version} download verified.")
             return info.version
 
@@ -145,7 +149,15 @@ class DebloatController:
             self.section.set_local_apk(path)
             self.section.show_status(f"KISS {version} verified. Preview to confirm compatibility with each player.")
 
-        self._background(save, "Downloading and verifying KISS…", ready, expected=12)
+        self._background(save, "Downloading and verifying KISS…", ready, expected=12,
+                         cancellable=True)
+
+    def cancel_transfer(self):
+        event = self._transfer_cancel_event
+        if event is None or event.is_set():
+            return
+        event.set()
+        self.section.set_transfer_cancel_pending()
 
     def retry(self):
         failed = self.section.retry_keys()
@@ -153,28 +165,47 @@ class DebloatController:
             self.section.select(failed)
             self.preview(self._retry_recovery)
 
-    def _background(self, work, message, finished, failed=None, *, expected=1):
+    def _background(self, work, message, finished, failed=None, *, expected=1,
+                    cancellable=False):
         """Pass structured results only after the Qt worker and window interlock finish."""
         result = []
+        can_start = (getattr(self.window, "_op_thread", None) is None
+                     and self._transfer_cancel_event is None)
+        cancel_event = Event() if cancellable and can_start else None
+        if cancel_event is not None:
+            self._transfer_cancel_event = cancel_event
+            self.section.set_transfer_cancel_available(True)
 
         def job(progress):
             try:
                 progress(message, 0)
-                value = work(StepReporter(progress, expected))
+                reporter = StepReporter(progress, expected)
+                reporter.cancelled = (cancel_event.is_set if cancel_event is not None
+                                      else lambda: False)
+                value = work(reporter)
+            except CancelledError:
+                detail = "F-Droid transfer cancelled. Choose Get KISS again to retry."
+                result.append(("cancelled", detail))
+                return True, detail
             except Exception as exc:
                 detail = _failure(exc)
-                result.append((False, detail))
+                result.append(("failed", detail))
                 return False, detail
-            result.append((True, value))
+            result.append(("ok", value))
             if isinstance(value, Report):
                 return not bool(value.retry), _summary(value)
             return "Review ready." if not isinstance(value, str) else "Download verified."
 
         def done():
+            if cancel_event is not None and self._transfer_cancel_event is cancel_event:
+                self._transfer_cancel_event = None
+                self.section.set_transfer_cancel_available(False)
             if not result:
                 return
-            ok, value = result[0]
-            if ok:
+            status, value = result[0]
+            if status == "cancelled":
+                self.section.show_status(value)
+            elif status == "ok":
                 finished(value)
             else:
                 self.section.show_status(value)
@@ -197,6 +228,7 @@ class DebloatController:
         keys = prepared or current
         profile = None if recovery else self.section.profile()
         local = "" if recovery else self.section.local_apk()
+        cancellable = bool(profile and profile.automatic_kiss and not local)
         if not keys:
             return
         inspections = 1
@@ -250,11 +282,14 @@ class DebloatController:
             self._background(lambda notify: self._engine.execute(plan, notify),
                              "Restoring reviewed backups…" if recovery else "Applying reviewed changes…",
                              received, cancel_after_error, expected=expected + sum(
-                                 len(item.steps) for item in plan.items if item.ready))
+                                 len(item.steps) for item in plan.items if item.ready),
+                             cancellable=bool(plan.profile and plan.profile.automatic_kiss
+                                              and not plan.local_apk))
 
         self._background(lambda notify: self._engine.preview(keys, profile, local, notify),
                          "Checking backups…" if recovery else "Checking the selected instances…",
-                         review, cancel_after_error, expected=expected)
+                         review, cancel_after_error, expected=expected,
+                         cancellable=cancellable)
 
     def _results(self, report, recovery=False):
         self._retry_recovery = recovery

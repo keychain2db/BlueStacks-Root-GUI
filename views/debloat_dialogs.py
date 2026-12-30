@@ -15,6 +15,28 @@ from debloat.profiles import Profile
 from views.debloat_section import text_label
 
 
+class _CheckLabel(QLabel):
+    """Give a wrapped checkbox caption the standard clickable behavior."""
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.buddy().isEnabled():
+            self.buddy().setFocus(Qt.MouseFocusReason)
+            self.buddy().setDown(True)
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        check = self.buddy()
+        if event.button() == Qt.LeftButton and check.isDown():
+            check.setDown(False)
+            if self.rect().contains(event.pos()):
+                check.click()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+
 class ProfileEditor(QDialog):
     """A candidate is always subject to the device's independent safety checks."""
 
@@ -101,7 +123,7 @@ class ProfileEditor(QDialog):
         self.restrict.setChecked(profile.restrict)
         layout.addWidget(self.restrict)
         self.warning = text_label(
-            "Windows denies writes to Everyone, including you. On macOS this removes write "
+            "Windows denies writes and deletion to Everyone, including you. On macOS this removes write "
             "permissions. These restrictions can interfere with updates.")
         self.restrict.toggled.connect(self.warning.setVisible)
         self.warning.setVisible(profile.restrict)
@@ -112,7 +134,7 @@ class ProfileEditor(QDialog):
         home_row.setContentsMargins(0, 0, 0, 0)
         self.auto_kiss = QCheckBox()
         self.auto_kiss.setAccessibleName(home_label_text)
-        self.kiss_label = QLabel(home_label_text)
+        self.kiss_label = _CheckLabel(home_label_text)
         self.kiss_label.setTextFormat(Qt.PlainText)
         self.kiss_label.setWordWrap(True)
         self.kiss_label.setBuddy(self.auto_kiss)
@@ -201,6 +223,7 @@ class ProfileEditor(QDialog):
         self.auto_kiss.setChecked(profile.automatic_kiss)
         self.auto_kiss.blockSignals(False)
         self.auto_kiss.setEnabled(profile.guest)
+        self.kiss_label.setEnabled(profile.guest)
         self.kiss_reset.setVisible(self._auto_kiss is not None)
 
         if not profile.guest:
@@ -289,6 +312,9 @@ def _review(plan):
                         "home": "Restore Home where possible. Android may ask you to confirm again.",
                         "shutdown": "No shutdown to undo. Android access is checked separately.",
                     }[step.kind]
+                    if step.kind == "home" and "launcher3" in step.snapshot():
+                        description = ("Re-enable Launcher 3 for Android user 0, restore its prior "
+                                       "Home setting and check that it opens.")
                 else:
                     description = step.detail
                 html.append("<li>" + _lines([description]) + "</li>")
@@ -349,7 +375,7 @@ class ReviewDialog(QDialog):
                 if profiles.data:
                     notes.append("App data can include local progress and sign-in state.")
             if any(s.kind == "folder" for it in ready for s in it.steps) and profiles.restrict:
-                notes.append("Windows will deny writes to Everyone, including you. "
+                notes.append("Windows will deny writes and deletion to Everyone, including you. "
                              "macOS will remove write access. Updates may fail.")
             if any(s.kind in ("folder", "package") for it in ready for s in it.steps):
                 notes.append("Backups stay on the same storage. Recovery refuses conflicting files.")

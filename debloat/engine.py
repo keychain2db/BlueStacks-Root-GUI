@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, Protocol
 
 from .journal import Journal, Record, Step
-from .model import CATALOG, Package
+from .model import CATALOG, LAUNCHER3, Package
 from .profiles import Profile
 
 
@@ -28,18 +28,21 @@ class Readiness:
     device: str = ""
     prepare: Step | None = None
     affected: tuple[str, ...] = ()
+    package_issue: str = ""
 
 
 class Session(Protocol):
     def check(self, profile: Profile | None) -> Readiness: ...
     def package(self, package: Package, profile: Profile) -> dict: ...
-    def home(self, removing: tuple[str, ...], local_apk: str) -> Step: ...
+    def home(self, removing: tuple[str, ...], local_apk: str, *, auto_kiss: bool,
+             disable_launcher3: bool, progress: Callable[[str], None]) -> Step | None: ...
     def folder(self, name: str, restrict: bool) -> dict: ...
-    def apply(self, step: Step, operation: str, *, local_apk: str = "") -> str:
+    def apply(self, step: Step, operation: str, *, local_apk: str = "",
+              progress: Callable[[str], None] | None = None) -> str:
         """Return a verification warning, or an empty string for verified success."""
         ...
     def review_preparation(self, step: Step, affected: tuple[str, ...]) -> tuple[Step, tuple[str, ...]]: ...
-    def restore(self, step: Step, operation: str) -> None: ...
+    def restore(self, step: Step, operation: str) -> str | None: ...
 
 
 class Platform(Protocol):
@@ -59,6 +62,8 @@ class Item:
     temporary: tuple[str, ...] = ()
     device: str = ""
     recovery_access: Readiness | None = None
+    home_issue: str = ""
+    package_issue: str = ""
 
     @property
     def ready(self) -> bool:
@@ -132,6 +137,32 @@ def _error(exc: Exception) -> str:
     return f"Could not verify this operation ({type(exc).__name__})."
 
 
+def _verified_message(step: Step) -> str:
+    if step.kind == "home":
+        result = f"Verified {step.target} as the default and foreground Home app."
+        if "launcher3" in step.snapshot():
+            result += " Launcher 3 is disabled for user 0. Its APK and data are intact."
+        return result
+    if step.kind == "shutdown":
+        return "Verified that the selected player stopped."
+    if step.kind == "folder" and step.snapshot().get("restrict"):
+        if step.snapshot().get("state", {}).get("guard"):
+            return f"Verified the {step.target} write restriction and its zero-byte guard file."
+        return f"Verified {step.target} is empty and write-restricted."
+    return f"Verified {step.target}."
+
+
+def _home_step(step: Step) -> bool:
+    return step.kind == "home" or step.kind == "package" and CATALOG[step.target].home
+
+
+def _without_home(item: Item) -> Item:
+    steps = tuple(step for step in item.steps if not _home_step(step))
+    if not any(step.kind != "shutdown" for step in steps):
+        steps = ()
+    return replace(item, steps=steps, home_issue="")
+
+
 class Engine:
     def __init__(self, platform: Platform, journal: Journal):
         self.platform = platform
@@ -147,30 +178,64 @@ class Engine:
             return Item(instance, (check.prepare,), check.details, affected=check.affected)
 
         steps, skipped, homes = [], [], []
+        stock_system_app = False
+        home_issue = ""
+        if check.package_issue:
+            skipped.append(check.package_issue)
         for name, package in CATALOG.items():
             if name in profile.allowlist or name in profile.excluded:
                 skipped.append(f"{name} is preserved by this profile.")
                 continue
-            if not profile.guest or name not in profile.selected:
+            if check.package_issue or not profile.guest or name not in profile.selected:
                 continue
             progress(f"Checking {package.label} on {instance.label}")
             snapshot = session.package(package, profile)
             status = snapshot["status"]
             if status in ("missing", "protected", "unchanged"):
+                if name == LAUNCHER3 and status == "protected" and not snapshot.get("unsafe"):
+                    facts = snapshot.get("facts", {})
+                    stock_system_app = all(facts.get(key) for key in (
+                        "pm_supported", "user0_exists", "current_user0", "installed", "system"
+                    )) and not facts.get("shared_uid")
                 skipped.append(f"{name}. {snapshot['reason']}")
                 continue
             if status == "orphan":
-                raise RuntimeError(f"{name}. {snapshot['reason']} Registration needs review.")
+                issue = f"{name}. {snapshot['reason']} Registration needs review."
+                if package.home:
+                    skipped.append(issue)
+                    continue
+                raise RuntimeError(issue)
             if status != "ready" or not snapshot["paths"]:
                 raise RuntimeError(f"Could not verify the selected files for {name}.")
-            if package.home:
-                homes.append(name)
             detail = f"Force-stop {name}, then back up and remove these files\n" + "\n".join(snapshot["paths"])
             if package.sensitive:
                 detail += "\nThis may affect sign-in or purchases."
-            steps.append(Step.create("package", name, snapshot, detail))
-        if homes:
-            steps.insert(0, session.home(tuple(homes), local_apk))
+            (homes if package.home else steps).append(Step.create("package", name, snapshot, detail))
+        # Some builds reclaim Home on every boot. The Android user setting is
+        # independent of root and leaves the verified system APK intact.
+        disable_launcher3 = bool((check.package_issue or stock_system_app)
+                                 and profile.apk and LAUNCHER3 in profile.selected
+                                 and (profile.automatic_kiss or local_apk))
+        if homes or profile.automatic_kiss or (disable_launcher3 and local_apk):
+            progress(f"Checking the default Home app on {instance.label}")
+            try:
+                switch = session.home(tuple(step.target for step in homes), local_apk,
+                                      auto_kiss=profile.automatic_kiss and not local_apk,
+                                      disable_launcher3=disable_launcher3, progress=progress)
+                if homes and not switch:
+                    raise RuntimeError("A working replacement Home could not be verified.")
+                if switch:
+                    if switch.kind != "home":
+                        raise RuntimeError("Invalid Home replacement plan.")
+                    # Journal the complete Home group first so its rollback can
+                    # never reverse unrelated packages or folders.
+                    steps = [switch, *homes, *steps]
+                else:
+                    skipped.append("The current Home is usable. No launcher change is needed.")
+            except (OSError, RuntimeError, ValueError) as exc:
+                home_issue = f"Launcher changes skipped. {_error(exc)}"
+                if homes:
+                    skipped.append("Preserved Home packages: " + ", ".join(s.target for s in homes))
 
         folders = []
         for name in profile.folders:
@@ -191,16 +256,23 @@ class Engine:
             else:
                 detail = f"Back up and empty {name}"
                 if profile.restrict:
-                    detail += " and restrict writes. This may prevent BlueStacks updates."
+                    detail += " and restrict writes and deletion. This may prevent BlueStacks updates." if (
+                        snapshot.get("permissions", {}).get("adapter") == "windows-acl-v1"
+                    ) else " and restrict writes. This may prevent BlueStacks updates."
+                    if snapshot.get("guard"):
+                        detail += (" Keep a zero-byte, read-only guard file in Flyers to protect "
+                                   "the folder on startup. Restore removes this file.")
                 folders.append(Step.create("folder", name, {
                     "state": snapshot, "restrict": profile.restrict,
                 }, detail))
-        if check.running and (steps or folders):
+        if check.running and (folders or any(s.kind == "package" for s in steps)):
             steps.append(Step.create("shutdown", instance.key, {"device": check.device},
                                      "Shut down this instance and verify that it stopped."))
         steps.extend(folders)
-        return Item(instance, tuple(steps), check.details, tuple(skipped),
-                    affected=(instance.key,), device=check.device)
+        blocked = (home_issue or check.package_issue) if not steps else ""
+        return Item(instance, tuple(steps), check.details, tuple(skipped), blocked=blocked,
+                    affected=(instance.key,), device=check.device,
+                    home_issue=home_issue, package_issue=check.package_issue)
 
     def preview(self, selected: tuple[str, ...], profile: Profile | None,
                 local_apk: str = "", progress: Progress = _quiet) -> Plan:
@@ -322,7 +394,7 @@ class Engine:
         return tuple(by_key.values())
 
     def _restore(self, record: Record, progress: Progress, access: Readiness | None = None,
-                 reviewed_preparation: Step | None = None) -> None:
+                 reviewed_preparation: Step | None = None) -> tuple[str, ...]:
         current = self.platform.discover().get(record.instance)
         if not current or current.identity != record.identity:
             raise RuntimeError("Cannot restore to a different or missing instance.")
@@ -334,6 +406,7 @@ class Engine:
         # Host folders must be restored while stopped. Only start the reviewed
         # Android instance once recovery actually reaches a guest step.
         temporary = None
+        notes = []
         try:
             for step in reversed(record.steps):
                 if access and access.prepare and step.kind in ("home", "package"):
@@ -349,18 +422,22 @@ class Engine:
                     session = self.platform.open(current)
                     access = None
                 progress(f"Restoring {step.target} on {current.label}")
-                session.restore(reviewed_preparation or step, record.operation)
+                notice = session.restore(reviewed_preparation or step, record.operation)
+                if notice:
+                    notes.append(notice)
         finally:
             if temporary:
                 self._restore(temporary, progress)
         record.state = "restored"
         self.journal.save(record)
+        return tuple(notes)
 
     def _run(self, item: Item, profile: Profile, progress: Progress, local_apk: str) -> Outcome:
         target = item.instance
         messages = list(item.skipped)
         record = Record.start(target.key, target.identity, item.affected)
-        warnings = []
+        warnings = [message for message in (item.home_issue, item.package_issue) if message]
+        home_failed = False
         try:
             session = self.platform.open(target)
             check = session.check(profile)
@@ -369,6 +446,9 @@ class Engine:
                     or (item.preparation and check.affected != item.affected)):
                 raise RuntimeError("Readiness changed. Review a fresh preview.")
             for step in item.steps:
+                if home_failed and (_home_step(step) or (
+                        step.kind == "shutdown" and not _without_home(item).steps)):
+                    continue
                 progress(f"{step.detail.splitlines()[0]} ({target.label})")
                 record.steps.append(step)
                 try:
@@ -376,22 +456,45 @@ class Engine:
                 except Exception:
                     record.steps.pop()
                     raise
-                warning = session.apply(step, record.operation,
-                                        local_apk=local_apk if step.kind == "home" else "")
+                try:
+                    if step.kind == "home":
+                        warning = session.apply(step, record.operation, local_apk=local_apk, progress=progress)
+                        if warning:
+                            raise RuntimeError(warning)
+                    else:
+                        warning = session.apply(step, record.operation)
+                except Exception as exc:
+                    if not _home_step(step) or not all(_home_step(s) for s in record.steps):
+                        raise
+                    # The original launcher must be safe before independent
+                    # work resumes. If rollback is inconclusive, leave the
+                    # pending record intact for explicit recovery.
+                    issue = f"Launcher changes stopped. {_error(exc)}"
+                    try:
+                        retained = self._restore(record, progress)
+                    except Exception as failure:
+                        return Outcome(target.key, target.label, "Failed", tuple(
+                            list(item.skipped) + [issue, f"Home recovery required. {_error(failure)}"]))
+                    messages = list(item.skipped) + list(retained or ("Restored and verified the previous Home.",))
+                    warnings.append(issue)
+                    home_failed = True
+                    record = Record.start(target.key, target.identity, item.affected)
+                    continue
                 if warning:
                     warnings.append(warning)
                 else:
-                    messages.append(f"Verified {step.target}.")
-            record.state = "prepared" if item.preparation else "complete"
-            self.journal.save(record)
+                    messages.append(_verified_message(step))
+            if record.steps:
+                record.state = "prepared" if item.preparation else "complete"
+                self.journal.save(record)
             status = "Incomplete" if warnings else "Prepared" if item.preparation else "Completed"
-            return Outcome(target.key, target.label, status, tuple(messages + warnings))
+            return Outcome(target.key, target.label, status, tuple(dict.fromkeys(messages + warnings)))
         except Exception as exc:
             messages.append(_error(exc))
             if record.steps:
                 try:
-                    self._restore(record, progress)
-                    messages.append("Previous state restored and verified.")
+                    retained = self._restore(record, progress)
+                    messages.extend(retained or ("Previous state restored and verified.",))
                 except Exception as failure:
                     messages.append(f"Recovery required. {_error(failure)}")
             return Outcome(target.key, target.label, "Failed", tuple(messages))
@@ -419,6 +522,19 @@ class Engine:
         changed_scope = {key for it in set(plan.settings).symmetric_difference(fresh.settings)
                          for key in it.affected}
         for previous, current in zip(plan.items, fresh.items):
+            if (not plan.recovery and previous.ready and not current.blocked
+                    and current.instance.key not in changed_scope and previous != current
+                    and not previous.preparation
+                    and (previous.home_issue or current.home_issue)):
+                # A launcher's availability can change while the dialog is
+                # open. Keep only the identical, already approved independent
+                # steps, never add a new download or a newly eligible removal.
+                old, new = _without_home(previous), _without_home(current)
+                if replace(old, skipped=()) == replace(new, skipped=()):
+                    issue = current.home_issue or "Home readiness changed. Preview again to change the launcher."
+                    current = replace(new, home_issue=issue)
+                    checked.append(current)
+                    continue
             if previous != current or current.instance.key in changed_scope:
                 current = replace(current, blocked="The preview changed. Review a fresh preview.")
             checked.append(current)
@@ -444,9 +560,9 @@ class Engine:
                     if (record.instance != target.key or record.identity != target.identity
                             or self._recovery_item(target, record) != item):
                         raise RuntimeError("The backup changed. Review recovery again.")
-                    self._restore(record, progress, item.recovery_access)
-                    result = Outcome(target.key, target.label, "Restored",
-                                     ("Previous state restored and verified.",))
+                    retained = self._restore(record, progress, item.recovery_access)
+                    result = Outcome(target.key, target.label, "Home restored" if retained else "Restored",
+                                     retained or ("Previous state restored and verified.",))
                 except Exception as exc:
                     result = Outcome(target.key, target.label, "Failed",
                                      (f"Recovery required. {_error(exc)}",))

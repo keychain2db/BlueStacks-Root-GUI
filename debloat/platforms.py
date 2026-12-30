@@ -108,9 +108,25 @@ class _BlueStacksAdapter:
                 # An inaccessible edition cannot prevent an independent one from
                 # proving its own filesystem and live player ownership.
                 logger.warning("Cannot verify BlueStacks installation (%s)", type(exc).__name__)
+        # Stopped players often retain the same last-used port. Only the
+        # explicitly named player that actually owns the listener can use it.
+        # Unknown peers, inaccessible processes and multiple owners fail closed.
+        for port, keys in ports.items():
+            if len(keys) == 1 and 1024 <= port <= 65535:
+                continue
+            owners = []
+            if 1024 <= port <= 65535 and keys.issubset(result):
+                try:
+                    for key in keys:
+                        player = self.process(result[key])
+                        if player and self._listens(player, port):
+                            owners.append(key)
+                except (RuntimeError, psutil.Error, OSError, subprocess.TimeoutExpired):
+                    owners.clear()
+            for key in keys.intersection(result):
+                if owners != [key]:
+                    result[key].port = None
         for entry in result.values():
-            if entry.port and (not 1024 <= entry.port <= 65535 or len(ports[entry.port]) != 1):
-                entry.port = None
             entry.complete = entry.complete and all(key in result for key in entry.peers)
         return result
 

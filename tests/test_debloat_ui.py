@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import threading
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QDialog, QFileDialog, QLabel, QMessageBox
 
 from debloat.engine import Engine, Instance, Item, Plan
+from debloat.fdroid import CancelledError
 from debloat.journal import Journal, Step
 from debloat.model import ESSENTIAL, FOLDERS
 from debloat.profiles import Profile, ProfileStore
@@ -16,6 +18,7 @@ from views import debloat_controller as controller
 from views.debloat_dialogs import ProfileEditor, ReviewDialog
 from views.main_window import MainWindow
 from views.privacy_page import PrivacyPage
+from views.progress import StepReporter
 
 from .test_debloat_engine import FakePlatform, _needs_preparation
 
@@ -24,7 +27,13 @@ from .test_debloat_engine import FakePlatform, _needs_preparation
 def subject(qtbot, tmp_path, monkeypatch):
     monkeypatch.setattr(MainWindow, "initialize_paths_and_instances", lambda self: None)
     window = MainWindow()
-    qtbot.addWidget(window)
+
+    def drain_worker(widget):
+        # Even a failed test must let a simulated journal write finish before
+        # pytest-qt closes the window or tears down its temporary directory.
+        qtbot.waitUntil(lambda: getattr(widget, "_op_thread", None) is None, timeout=30000)
+
+    qtbot.addWidget(window, before_close_func=drain_worker)
     window.status_refresh_timer.stop()
     page = window.privacy_page
     window.pages.setCurrentWidget(page)
@@ -65,6 +74,7 @@ def test_selection_is_independent_from_tracker_and_refresh_never_widens(qtbot):
     page.set_busy(True)
     assert not section.preview.isEnabled()
     assert not section.customize.isEnabled()
+    assert section.cancel_transfer.isHidden()
     page.set_busy(False)
     section.instances.setCurrentRow(0)
     qtbot.keyClick(section.instances, Qt.Key_Space)
@@ -140,6 +150,54 @@ def test_profile_editor_shows_effective_policy_and_remembers_the_checkbox(qtbot)
     assert ESSENTIAL[0] not in editor.value.packages
 
 
+@pytest.mark.parametrize("palette", ["dark", "light"])
+def test_package_column_headings_have_visible_text(qtbot, palette):
+    from PyQt5.QtGui import QFontDatabase
+    from views import theme
+
+    if not QFontDatabase().families():
+        pytest.skip("Qt needs installed fonts to check rendered label contrast")
+
+    editor = ProfileEditor(None, Profile.extended())
+    qtbot.addWidget(editor)
+    editor.setStyleSheet(theme.stylesheet_for(palette))
+    editor.show()
+    header = editor.packages.header()
+    image = header.viewport().grab().toImage()
+    # Sample the interior of each section. A native light header with white
+    # labels in dark mode otherwise renders as an entirely blank strip.
+    scale = image.devicePixelRatio()
+    for index in range(header.count()):
+        x = header.sectionViewportPosition(index)
+        w = header.sectionSize(index)
+        values = [
+            image.pixelColor(col, row).lightness()
+            for col in range(int((x + 4) * scale), int((x + w - 4) * scale))
+            for row in range(int(3 * scale), image.height() - int(3 * scale))
+        ]
+        assert max(values) - min(values) > 100
+
+
+def test_wrapped_kiss_caption_toggles_the_same_preference(qtbot):
+    editor = ProfileEditor(None, Profile.extended())
+    qtbot.addWidget(editor)
+    editor.show()
+    assert editor.auto_kiss.isChecked() and editor._auto_kiss is None
+    qtbot.mouseClick(editor.kiss_label, Qt.LeftButton)
+    assert not editor.auto_kiss.isChecked() and editor._auto_kiss is False
+    qtbot.mouseClick(editor.kiss_label, Qt.LeftButton)
+    assert editor.auto_kiss.isChecked() and editor._auto_kiss is True
+    for op in editor.operations.values():
+        op.setChecked(False)
+    assert not editor.kiss_label.isEnabled()
+    qtbot.mouseClick(editor.kiss_label, Qt.LeftButton)
+    assert not editor.auto_kiss.isChecked() and editor._auto_kiss is True
+    editor.operations["apk"].setChecked(True)
+    assert editor.kiss_label.isEnabled() and editor.auto_kiss.isChecked()
+    editor.kiss_reset.click()
+    assert editor._auto_kiss is None and editor.auto_kiss.isChecked()
+
+
 def test_automatic_kiss_tracks_package_policies_and_manual_override(qtbot):
     extended = ProfileEditor(None, Profile.extended())
     qtbot.addWidget(extended)
@@ -203,6 +261,115 @@ def test_saved_manual_kiss_choice_survives_editor_package_changes(qtbot):
     assert not editor.auto_kiss.isChecked()
     editor.finish(False)
     assert editor.value.auto_kiss is False
+
+
+def test_get_kiss_cancel_is_scoped_and_next_transfer_starts_fresh(
+        subject, qtbot, monkeypatch, tmp_path):
+    _, manager, _, _ = subject
+    section = manager.section
+    section.select(("Work",))
+    destination = tmp_path / "KISS-Launcher.apk"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(destination), ""))
+    started = threading.Event()
+    release = threading.Event()
+    cancelled_callbacks = []
+
+    def blocked_download(path, *, progress=None, cancelled=None):
+        cancelled_callbacks.append(cancelled)
+        started.set()
+        if not release.wait(5):
+            raise TimeoutError("fixture transfer was not released")
+        if cancelled and cancelled():
+            raise CancelledError("fixture transfer cancelled")
+        return SimpleNamespace(version="3.30.3")
+
+    monkeypatch.setattr(controller, "download_kiss", blocked_download)
+    manager.get_kiss()
+    qtbot.waitUntil(started.is_set, timeout=3000)
+    assert section.cancel_transfer.isVisible() and section.cancel_transfer.isEnabled()
+    assert not section.profiles.isEnabled()
+    assert section.selected() == ("Work",)
+    assert callable(cancelled_callbacks[0]) and not cancelled_callbacks[0]()
+
+    section.cancel_transfer.click()
+    assert not section.cancel_transfer.isEnabled()
+    assert "Cancellation requested" in section.status.text()
+    release.set()
+    qtbot.waitUntil(lambda: "cancelled" in section.status.text().lower(), timeout=5000)
+    assert section.cancel_transfer.isHidden()
+    assert section.profiles.isEnabled()
+    assert section.selected() == ("Work",)
+    assert cancelled_callbacks[0]()
+    assert not destination.exists()
+
+    starts = []
+
+    def successful_download(path, *, progress=None, cancelled=None):
+        starts.append(cancelled())
+        return SimpleNamespace(version="3.30.3")
+
+    monkeypatch.setattr(controller, "download_kiss", successful_download)
+    manager.get_kiss()
+    qtbot.waitUntil(lambda: section.local_apk() == str(destination), timeout=5000)
+    assert starts == [False]
+    assert section.profiles.isEnabled()
+    assert section.cancel_transfer.isHidden()
+
+
+def test_automatic_home_preview_receives_cancel_event_through_step_reporter(
+        subject, qtbot, monkeypatch):
+    window, manager, platform, _ = subject
+    section = manager.section
+    section.select(("Work",))
+    started = threading.Event()
+    release = threading.Event()
+    observed = {}
+    original = manager._engine.preview
+
+    def preview(keys, profile, local_apk, progress):
+        observed["progress"] = progress
+        observed["cancelled_callable"] = callable(progress.cancelled)
+        started.set()
+        if not release.wait(5):
+            raise TimeoutError("fixture preview was not released")
+        observed["cancelled"] = progress.cancelled()
+        return original(keys, profile, local_apk, progress)
+
+    monkeypatch.setattr(manager._engine, "preview", preview)
+    monkeypatch.setattr(ReviewDialog, "exec_", lambda dialog: QDialog.Rejected)
+    manager.preview()
+    qtbot.waitUntil(started.is_set, timeout=3000)
+    assert section.cancel_transfer.isVisible() and section.cancel_transfer.isEnabled()
+    assert isinstance(observed["progress"], StepReporter)
+    assert observed["cancelled_callable"]
+
+    section.cancel_transfer.click()
+    release.set()
+    qtbot.waitUntil(lambda: section.cancel_transfer.isHidden()
+                    and window._op_thread is None, timeout=5000)
+    assert observed["cancelled"]
+    assert section.selected() == ("Work",)
+    assert not platform.events
+
+
+def test_cancel_transfer_control_fits_narrow_privacy_layout(qtbot):
+    page = PrivacyPage()
+    qtbot.addWidget(page)
+    page.set_instances({"A": None}, {"A": "Work"})
+    width = max(580, page.scroll.widget().minimumSizeHint().width() + 64)
+    page.resize(width, 360)
+    page.show()
+    section = page.debloat
+    section.set_transfer_cancel_available(True)
+    section.set_busy(True)
+    qtbot.waitUntil(lambda: section.cancel_transfer.isVisible())
+    assert section.cancel_transfer.isEnabled()
+    assert section.cancel_transfer.geometry().right() < section.width()
+    assert page.scroll.horizontalScrollBar().maximum() == 0
+    section.set_busy(False)
+    section.set_transfer_cancel_available(False)
+    assert section.profiles.isEnabled()
+    assert section.cancel_transfer.isHidden()
 
 
 def test_profile_export_import_and_save_are_choice_only(subject, monkeypatch, tmp_path):
@@ -471,7 +638,7 @@ def test_cancel_after_mixed_preparation_keeps_other_outcomes(subject, qtbot, mon
     monkeypatch.setattr(ReviewDialog, "exec_", lambda dialog: next(decisions))
     manager.section.select_all.click()
     manager.section.preview.click()
-    qtbot.waitUntil(lambda: bool(reports), timeout=10000)
+    qtbot.waitUntil(lambda: bool(reports), timeout=30000)
     assert {row.key: row.status for row in reports[0].results} == {
         "Work": "Restored", "Games": "Completed"}
     assert not work.changes

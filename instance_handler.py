@@ -27,7 +27,27 @@ def launch_instance(install_dir: str, instance_name: str) -> None:
     if not os.path.isfile(exe):
         raise RuntimeError("HD-Player.exe not found in %s" % install_dir)
     logger.info("Launching instance %s via %s", instance_name, exe)
-    subprocess.Popen([exe, "--instance", instance_name], close_fds=True)
+    subprocess.Popen([exe, "--instance", instance_name], close_fds=True,
+                     cwd=install_dir, env=_player_environment())
+
+
+def _player_environment() -> dict[str, str]:
+    """Keep the host's Qt plugins and Python/runtime paths out of HD-Player."""
+    keep = {
+        "SYSTEMROOT", "WINDIR", "USERPROFILE", "USERNAME", "USERDOMAIN", "TEMP", "TMP",
+        "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "ALLUSERSPROFILE", "PUBLIC", "COMSPEC",
+        "SYSTEMDRIVE", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+        "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432",
+        "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER",
+        "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "OS", "PATHEXT", "COMPUTERNAME",
+        "HOMEDRIVE", "HOMEPATH", "LOGONSERVER", "SESSIONNAME",
+    }
+    env = {name: value for name, value in os.environ.items() if name.upper() in keep}
+    root = os.environ.get("SystemRoot", "")
+    if root and os.path.isabs(root):
+        system = os.path.join(root, "System32")
+        env["PATH"] = os.pathsep.join((system, root, os.path.join(system, "Wbem")))
+    return env
 
 
 def _launch_instance_macos(install_dir: str, instance_name: str) -> None:

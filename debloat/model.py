@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 FOLDERS = ("topbar", "Promotions", "Onboardings", "nowBux", "Flyers")
+LAUNCHER3 = "com.uncube.launcher3"
 
 
 @dataclass(frozen=True)
@@ -41,7 +42,7 @@ CATALOG = {
         _candidate("com.bluestacks.nowgg", "now.gg", "Optional"),
         _candidate("com.bluestacks.bsxlauncher", "BlueStacks X", "Home"),
         _candidate("com.bluestacks.home", "BlueStacks Home", "Home"),
-        _candidate("com.uncube.launcher3", "Launcher 3", "Home"),
+        _candidate(LAUNCHER3, "Launcher 3", "Home"),
         _candidate("gg.now.ads.service", "Ads service", "Promotions"),
         _candidate("gg.now.accounts", "now.gg accounts", "Accounts"),
         _candidate("com.bluestacks.billing.service", "BlueStacks billing", "Billing"),

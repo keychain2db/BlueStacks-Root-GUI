@@ -40,7 +40,9 @@ class FakeSession:
             "status": "ready", "paths": [package.directory + "/base.apk"], "reason": "",
         })
 
-    def home(self, removing, local_apk):
+    def home(self, removing, local_apk, *, auto_kiss=False, disable_launcher3=False, progress=None):
+        self.home_request = (removing, local_apk, auto_kiss)
+        self.disable_launcher3 = disable_launcher3
         return Step.create("home", "Replacement Home", {"removed": removing},
                            "Verify that the replacement opens.")
 
@@ -48,7 +50,7 @@ class FakeSession:
         return {"supported": True, **self.folders.get(
             name, {"exists": True, "empty": False, "restricted": False})}
 
-    def apply(self, step, operation, *, local_apk=""):
+    def apply(self, step, operation, *, local_apk="", progress=None):
         if local_apk:
             assert step.kind == "home"
             self.chosen_apk = local_apk
@@ -286,9 +288,140 @@ def test_failed_home_switch_stops_before_touching_old_launcher(setup):
     work.fail_at = "Replacement Home"
     result = engine.execute(engine.preview(("Work",), Profile.extended()))
     assert not result.complete
-    assert platform.events == [("Work", "apply", "Replacement Home"),
-                               ("Work", "undo", "Replacement Home")]
+    assert platform.events[:2] == [("Work", "apply", "Replacement Home"),
+                                  ("Work", "undo", "Replacement Home")]
+    assert not any(p.name in work.changes for p in CATALOG.values() if p.home)
+    assert ESSENTIAL[0] in work.changes and FOLDERS[0] in work.changes
+    assert result.results[0].status == "Incomplete"
+    assert engine.execute(engine.preview(("Work",), None)).complete
     assert not work.changes
+
+
+def test_failed_home_recovery_leaves_pending_record_and_stops_this_player(setup):
+    engine, platform = setup
+    work = platform.sessions["Work"]
+    work.fail_at, work.restore_error = "Replacement Home", True
+    result = engine.execute(engine.preview(("Work", "Games"), Profile()))
+    assert result.retry == ("Work",)
+    assert work.changes == {"Replacement Home"}
+    assert ESSENTIAL[0] in platform.sessions["Games"].changes
+    assert not engine.preview(("Work",), Profile()).actionable
+    work.restore_error = False
+    assert engine.execute(engine.preview(("Work",), None)).complete
+    assert not work.changes
+
+
+def test_verified_previous_home_with_retained_app_no_longer_blocks_recovery(setup, monkeypatch):
+    engine, platform = setup
+    work = platform.sessions["Work"]
+    work.fail_at, work.interrupt = "Replacement Home", True
+    with pytest.raises(KeyboardInterrupt):
+        engine.execute(engine.preview(("Work",), Profile()))
+    undo = work.restore
+
+    def keep_new_app(step, operation):
+        undo(step, operation)
+        return "Kept the unowned installed launcher. Previous Home verified."
+
+    monkeypatch.setattr(work, "restore", keep_new_app)
+    report = engine.execute(engine.preview(("Work",), None))
+    assert report.results[0].status == "Home restored"
+    assert "Kept" in report.results[0].messages[0]
+    assert not report.retry
+    assert engine.preview(("Work",), Profile()).actionable
+
+
+def test_home_rollback_after_interruption_does_not_remove_old_launcher(setup):
+    engine, platform = setup
+    work = platform.sessions["Work"]
+    work.fail_at, work.interrupt = "Replacement Home", True
+    with pytest.raises(KeyboardInterrupt):
+        engine.execute(engine.preview(("Work",), Profile()))
+    assert work.changes == {"Replacement Home"}
+    restarted = Engine(platform, Journal(engine.journal.directory))
+    assert not restarted.preview(("Work",), Profile()).actionable
+    assert restarted.execute(restarted.preview(("Work",), None)).complete
+    assert not work.changes
+
+
+@pytest.mark.parametrize("phase", ["preview", "confirm", "both"])
+def test_metadata_unavailable_keeps_independent_work_and_preserves_home(setup, phase, monkeypatch):
+    engine, platform = setup
+    work = platform.sessions["Work"]
+    original = work.home
+
+    def missing(*args, **kwargs):
+        raise RuntimeError("Check the network and retry F-Droid.")
+
+    if phase != "confirm":
+        monkeypatch.setattr(work, "home", missing)
+    plan = engine.preview(("Work",), Profile())
+    if phase != "confirm":
+        assert "F-Droid" in plan.items[0].home_issue
+    monkeypatch.setattr(work, "home", original if phase == "preview" else missing)
+    report = engine.execute(plan)
+    assert report.retry == ("Work",)
+    assert ESSENTIAL[0] in work.changes and FOLDERS[0] in work.changes
+    assert not any(p.name in work.changes for p in CATALOG.values() if p.home)
+    assert "Replacement Home" not in work.changes
+
+
+def test_launcher_only_without_guest_root_never_requests_file_actions_or_shutdown(setup):
+    engine, platform = setup
+    work = platform.sessions["Work"]
+    work.checks = replace(work.checks, package_issue="Guest file cleanup needs root.")
+    profile = replace(Profile(), folders=())
+    plan = engine.preview(("Work",), profile)
+    assert work.home_request == ((), "", True)
+    assert work.disable_launcher3 is True
+    assert [s.kind for s in plan.items[0].steps] == ["home"]
+    assert engine.execute(plan).results[0].status == "Incomplete"
+    assert work.changes == {"Replacement Home"}
+    assert not engine.preview(("Work",), replace(profile, auto_kiss=False)).actionable
+
+
+def test_reversible_stock_launcher_setting_requires_selected_apk_and_missing_file_access(setup):
+    engine, platform = setup
+    work = platform.sessions["Work"]
+    profile = replace(Profile(), folders=())
+    engine.preview(("Work",), profile)
+    assert work.disable_launcher3 is False
+    work.checks = replace(work.checks, package_issue="File access unavailable.")
+    for limited in (replace(profile, apk=False),
+                    replace(profile, excluded=("com.uncube.launcher3",), auto_kiss=True),
+                    replace(profile, allowlist=("com.uncube.launcher3",), auto_kiss=True)):
+        engine.preview(("Work",), limited)
+        assert work.disable_launcher3 is False
+    engine.preview(("Work",), replace(profile, auto_kiss=False), "local.apk")
+    assert work.home_request == ((), "local.apk", False)
+    assert work.disable_launcher3 is True
+
+
+def test_stock_system_launcher_uses_same_reversible_setting_with_root(setup):
+    engine, platform = setup
+    work = platform.sessions["Work"]
+    name = "com.uncube.launcher3"
+    facts = dict(pm_supported=True, user0_exists=True, current_user0=True,
+                 installed=True, system=True, shared_uid=False)
+    work.packages[name] = dict(status="protected", reason="System package.", facts=facts)
+    plan = engine.preview(("Work",), Profile())
+    assert work.disable_launcher3 and name not in work.home_request[0]
+    assert not any(s.target == name for s in plan.items[0].steps if s.kind == "package")
+    facts["shared_uid"] = True
+    engine.preview(("Work",), Profile())
+    assert not work.disable_launcher3
+
+
+def test_manual_apk_suppresses_automatic_download_while_preserving_guard(setup):
+    engine, platform = setup
+    work = platform.sessions["Work"]
+    profile = _profile(packages=("com.uncube.launcher3",))
+    engine.preview(("Work",), profile, "local.apk")
+    assert work.home_request == (profile.packages, "local.apk", False)
+    engine.preview(("Work",), replace(profile, auto_kiss=False))
+    assert work.home_request == (profile.packages, "", False)
+    engine.preview(("Work",), profile)
+    assert work.home_request == (profile.packages, "", True)
 
 
 def test_missing_and_orphaned_registration_are_distinct(setup):
@@ -409,7 +542,7 @@ def test_noop_folder_needs_no_permissions_change(setup):
     platform.sessions["Games"].folders["Flyers"] = {
         "exists": True, "empty": True, "restricted": False, "supported": False,
         "support_reason": "extended_acl"}
-    plan = engine.preview(("Games",), _profile(folders=("Flyers",)))
+    plan = engine.preview(("Games",), _profile(folders=("Flyers",), restrict=False))
     assert plan.actionable
     assert not any(s.kind == "folder" for s in plan.items[0].steps)
     assert any("already matches" in s for s in plan.items[0].skipped)

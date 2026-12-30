@@ -61,13 +61,16 @@ class CleanupSession:
             raise RuntimeError("Verify the replacement Home before changing the original.")
         self.launcher.guard(package)
 
-    def _home_manager(self):
+    def _home_manager(self, progress=None):
         from .launcher import HomeManager
         edition = "Air" if self.adapter.air else "Windows"
-        return HomeManager(self.device, release=f"{edition} {self.layout.version}")
+        return HomeManager(self.device, release=f"{edition} {self.layout.version}", progress=progress,
+                           cancelled=getattr(progress, "cancelled", None))
 
-    def home(self, removing, local_apk):
-        return self._home_manager().plan(removing, local_apk)
+    def home(self, removing, local_apk, *, auto_kiss=False, disable_launcher3=False, progress=None):
+        return self._home_manager(progress).plan(
+            removing, local_apk, auto_kiss=auto_kiss, disable_launcher3=disable_launcher3
+        )
 
     def _switches(self, layout):
         """Only supported config toggles. No system disk writes or patch application."""
@@ -156,9 +159,22 @@ class CleanupSession:
         self.device = self._device(layout)
         if not self.device.connected():
             return self._preparation(layout, True, details, recovery=profile is None)
-        self._device_key = self.device.probe()
-        details += (f"Android API {self.device.sdk}. ADB, root and writable app storage verified.",)
-        return Readiness(details, True, self._device_key)
+        issue = self._probe()
+        access = ("ADB verified. Confirm any BlueStacks quit prompt for folder cleanup." if issue
+                  else "ADB, root and writable app storage verified.")
+        details += (f"Android API {self.device.sdk}. {access}",)
+        return Readiness(details, True, self._device_key, package_issue=issue)
+
+    def _probe(self):
+        try:
+            self._device_key = self.device.probe()
+        except AccessRequired:
+            # Home installation and verification use Android's own package
+            # manager. Only the guest file operations require writable root.
+            self._device_key = self.device.probe(require_root=False)
+            return ("Guest file cleanup skipped. Verify root and writable app storage "
+                    "on this player before removing package files.")
+        return ""
 
     def _startup(self, layout, *, launch):
         if not self.adapter.process(layout):
@@ -172,7 +188,7 @@ class CleanupSession:
                 self.device = self._device(layout)
                 if not self.device.connected():
                     self.device.connect()
-                self._device_key = self.device.probe()
+                self._probe()
                 return
             except AccessRequired:
                 raise
@@ -183,9 +199,17 @@ class CleanupSession:
                 time.sleep(2)
 
     def _stop(self, layout):
-        if not self.adapter.process(layout):
+        player = self.adapter.process(layout)
+        if not player:
             return
-        self.device.power_off()
+        if self.device.root_available:
+            self.device.power_off()
+        else:
+            # Keep shutdown scoped to the same running player even when
+            # Android correctly denies elevated filesystem privileges.
+            if self.device.binding() != self.device.owner:
+                raise RuntimeError("The selected player changed before shutdown.")
+            self.adapter.close_player(layout, self.adapter.player_id(player))
         self._wait_for_exit(layout)
 
     def _wait_for_exit(self, layout):
@@ -278,7 +302,7 @@ class CleanupSession:
             for key in players:
                 self._startup(verified_layouts()[key], launch=snapshot["launch"])
 
-    def apply(self, step: Step, operation: str, *, local_apk: str = "") -> str:
+    def apply(self, step: Step, operation: str, *, local_apk: str = "", progress=None) -> str:
         layout = self._resolve()
         state = step.snapshot()
         if step.kind == "prepare":
@@ -296,13 +320,16 @@ class CleanupSession:
             if not self.device or layout.port != self.layout.port:
                 raise RuntimeError("The selected player changed before cleanup.")
             if step.kind == "home":
-                self.launcher = self._home_manager()
+                self.launcher = self._home_manager(progress)
                 self.launcher.apply(step, local_apk)
             elif step.kind == "package":
                 packages = self._packages()
                 package = CATALOG[step.target]
                 packages.apply(package, state, operation)
-                return packages.verify(package, state, operation)
+                warning = packages.verify(package, state, operation)
+                if package.home:
+                    self._guard_home(package.name)
+                return warning
             elif step.kind == "shutdown":
                 if state["device"] != self._device_key or step.target != self.instance.key:
                     raise RuntimeError("The active Android device changed.")
@@ -322,7 +349,13 @@ class CleanupSession:
             if not self.device:
                 self._startup(layout, launch=True)
             if step.kind == "home":
-                self._home_manager().restore(step)
+                from .launcher import RetainedLauncher
+                try:
+                    self._home_manager().restore(step)
+                except RetainedLauncher as exc:
+                    # The prior default and its foreground activity have been
+                    # verified. A preserved app must not lock future recovery.
+                    return str(exc)
             else:
                 self._packages().restore(CATALOG[step.target], state, operation)
         # Shutdown needs no undo of its own. Guest recovery starts just this player.

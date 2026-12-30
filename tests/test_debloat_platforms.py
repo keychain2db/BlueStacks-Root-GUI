@@ -57,6 +57,7 @@ def test_multi_installation_duplicate_ports_have_no_fallback(tmp_path, monkeypat
     a = installation(tmp_path, "NXT", ("Alpha", "Beta"))
     b = installation(tmp_path, "MSI", ("Alpha",))
     monkeypatch.setattr(platforms.registry_handler, "get_all_bluestacks_installations", lambda: [a, b])
+    monkeypatch.setattr(platforms.psutil, "process_iter", lambda *_: [])
     adapter = WindowsAdapter()
     items = adapter.discover()
     assert len(items) == 3
@@ -99,6 +100,28 @@ class Player:
 
     def net_connections(self, **kwargs):
         return [SimpleNamespace(status="LISTEN", laddr=SimpleNamespace(ip="127.0.0.1", port=self.port))]
+
+
+def test_stale_duplicate_port_needs_one_explicit_listener_and_rechecks(tmp_path, monkeypatch):
+    inst = installation(tmp_path, "NXT", ("Alpha", "Beta"))
+    config = tmp_path / "NXT" / "bluestacks.conf"
+    config.write_text(config.read_text().replace("5565", "5555"))
+    monkeypatch.setattr(platforms.registry_handler, "get_all_bluestacks_installations", lambda: [inst])
+    player = tmp_path / "NXT" / "bin" / "HD-Player.exe"
+    running = [Player(player)]
+    monkeypatch.setattr(platforms.psutil, "process_iter", lambda *_: running)
+    adapter = WindowsAdapter()
+    items = adapter._layouts()
+    assert items["Beta (NXT)"].port is None
+    target = items["Alpha (NXT)"]
+    assert target.port == 5555 and adapter.binding(target) == "123:4567"
+    running.append(Player(player, ("--instance", "Beta")))
+    assert all(layout.port is None for layout in adapter._layouts().values())
+    running.pop(0)
+    with pytest.raises(RuntimeError, match="Start this instance"):
+        adapter.binding(target)
+    running[0].args = ()
+    assert all(layout.port is None for layout in adapter._layouts().values())
 
 
 @pytest.mark.parametrize("air", [False, True], ids=["Windows", "Air"])

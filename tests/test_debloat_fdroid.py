@@ -1,11 +1,13 @@
 """Synthetic signed-index, compatibility, retry, and download checks."""
 from __future__ import annotations
 
+import errno
 import gzip
 import hashlib
 import http.client
 import io
 import json
+import ssl
 import time
 import urllib.error
 import zlib
@@ -176,6 +178,62 @@ def test_signed_entry_and_index_resolve_latest_stable_compatible(monkeypatch, si
     assert (fdroid._REPO + "index-v2.json") in repo.calls
 
 
+def test_signed_release_channels_and_compact_prerelease_names_are_respected(
+        monkeypatch, signing_keys, tmp_path):
+    stable = Repository.version(233, "3.30.3", payload=APK_BYTES)
+    stable[1]["releaseChannels"] = ["Stable"]
+    beta = Repository.version(234, "3.31.0")
+    beta[1]["releaseChannels"] = ["Beta"]
+    preview = Repository.version(235, "3.32.0")
+    preview[1]["releaseChannels"] = ["Experimental"]
+    rows = [stable, beta, preview, Repository.version(236, "3.33.0rc1"),
+            Repository.version(237, "3.34.0 Beta 2")]
+    repo = Repository(monkeypatch, signing_keys, rows)
+    assert apk.latest_kiss(25, ("x86_64",)).digest == stable[0]
+    assert fdroid.release_by_digest(beta[0], APK_SIGNER) is None
+    target = tmp_path / "automatic.apk"
+    assert apk.download_kiss(target).digest == stable[0]
+    assert target.read_bytes() == APK_BYTES
+    assert [url for url in repo.calls if url.endswith(".apk")] == [
+        fdroid._REPO + "fr.neamar.kiss_233.apk"]
+    repo.set_versions([beta])
+    with pytest.raises(fdroid.MetadataError, match="no stable"):
+        apk.latest_kiss(25, ("x86_64",))
+
+
+@pytest.mark.parametrize("bad_channels", ["Beta", None, [False], [""]])
+def test_malformed_release_channels_cannot_be_treated_as_stable(monkeypatch, signing_keys,
+                                                               bad_channels):
+    row = Repository.version(233, "3.30.3")
+    row[1]["releaseChannels"] = bad_channels
+    Repository(monkeypatch, signing_keys, [row])
+    with pytest.raises(fdroid.MetadataError, match="release channel"):
+        apk.latest_kiss(25, ())
+
+
+def test_signed_manifest_max_sdk_limits_automatic_selection(monkeypatch, signing_keys):
+    older = Repository.version(233, "3.30.3")
+    newer = Repository.version(234, "3.31.0")
+    newer[1]["manifest"]["maxSdkVersion"] = 25
+    newer[1]["releaseChannels"] = []
+    repo = Repository(monkeypatch, signing_keys, [older, newer])
+    assert apk.latest_kiss(25, ()).max_sdk == 25
+    assert apk.latest_kiss(26, ()).digest == older[0]
+    newer[1]["manifest"]["usesSdk"]["maxSdkVersion"] = 33
+    repo.set_versions([newer])
+    with pytest.raises(fdroid.MetadataError, match="maximum SDK"):
+        apk.latest_kiss(26, ())
+
+
+@pytest.mark.parametrize("low, high", [(0, 25), (24, 23), (21, False)])
+def test_invalid_android_sdk_range_is_rejected(monkeypatch, signing_keys, low, high):
+    row = Repository.version(233, "3.30.3", min_sdk=low)
+    row[1]["manifest"]["maxSdkVersion"] = high
+    Repository(monkeypatch, signing_keys, [row])
+    with pytest.raises(fdroid.MetadataError, match="SDK"):
+        apk.latest_kiss(25, ())
+
+
 def test_signed_index_cache_avoids_second_large_transfer(monkeypatch, signing_keys):
     repo = Repository(monkeypatch, signing_keys)
     assert apk.latest_kiss(33, ()).version == "3.30.3"
@@ -183,6 +241,8 @@ def test_signed_index_cache_avoids_second_large_transfer(monkeypatch, signing_ke
     assert apk.latest_kiss(33, ()).version == "3.30.3"
     assert repo.calls.count(fdroid._REPO + "index-v2.json") == before == 1
     assert repo.calls.count(fdroid._ENTRY_URL) == 2
+    with pytest.raises(fdroid.SignatureError, match="signer"):
+        fdroid.latest_kiss(33, (), "cd" * 32)
 
 
 def test_large_metadata_progress_is_throttled_and_cancel_checks_stay_per_chunk(monkeypatch):
@@ -467,6 +527,34 @@ def test_truncated_apk_read_retries_from_clean_temp_file(monkeypatch, signing_ke
     assert not failed_target.exists()
 
 
+# Build fresh failures per request. Python 3.9's HTTPError proxies attributes
+# to a stream, including during pytest's parameter ID discovery.
+@pytest.mark.parametrize("make_error, expected, retries", [
+    (lambda: urllib.error.HTTPError("https://invalid.example/private", 404, "hidden", {},
+                                    io.BytesIO()), "HTTP 404", 1),
+    (lambda: urllib.error.HTTPError("https://invalid.example/private", 503, "hidden", {},
+                                    io.BytesIO()), "HTTP 503", fdroid._ATTEMPTS),
+    (lambda: urllib.error.URLError(ssl.SSLCertVerificationError("hidden")), "certificate", 1),
+    (lambda: urllib.error.URLError(TimeoutError("hidden")), "timed out", fdroid._ATTEMPTS),
+    (lambda: FileNotFoundError(errno.ENOENT, "hidden", "private.pem"), "HTTPS", 1),
+    (lambda: PermissionError("hidden"), "Access denied", 1),
+    (lambda: OSError(errno.ENOSPC, "hidden"), "free space", 1),
+])
+def test_download_diagnostics_are_actionable_and_path_free(monkeypatch, make_error, expected, retries):
+    attempts = []
+
+    def fail(request, timeout):
+        attempts.append(timeout)
+        raise make_error()
+
+    monkeypatch.setattr(fdroid.urllib.request, "urlopen", fail)
+    monkeypatch.setattr(fdroid.time, "sleep", lambda _s: None)
+    with pytest.raises(fdroid.DownloadError, match=expected) as error:
+        fdroid._fetch_bytes(fdroid._ENTRY_URL, max_bytes=1024, label="F-Droid entry")
+    assert attempts == [fdroid._TIMEOUT_SECONDS] * retries
+    assert "hidden" not in str(error.value) and "private" not in str(error.value)
+
+
 def test_bad_apk_digest_and_existing_destination_never_overwrite(
         monkeypatch, signing_keys, tmp_path):
     repo = Repository(monkeypatch, signing_keys)
@@ -474,7 +562,7 @@ def test_bad_apk_digest_and_existing_destination_never_overwrite(
     url = fdroid._REPO + "fr.neamar.kiss_233.apk"
     repo.responses[url] = b"bad bytes with wrong signed digest"
     target = tmp_path / "KISS.apk"
-    with pytest.raises(fdroid.DownloadError, match="failed after"):
+    with pytest.raises(fdroid.DownloadError, match="failed after.*signed"):
         apk.download_kiss(target, info)
     assert not target.exists()
     target.write_bytes(b"user data")

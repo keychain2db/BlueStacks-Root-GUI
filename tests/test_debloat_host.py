@@ -215,9 +215,220 @@ def test_native_windows_acl_restriction_and_restore_use_synthetic_folder(tmp_pat
     restricted = manager.inspect("Promotions", restrict=True)
     assert restricted["restricted"] is True
     assert restricted["empty"] is True
+    windows = WindowsPermissions()
+    security, _ = windows._modules()
+    descriptor = security.GetNamedSecurityInfo(
+        str(folder), security.SE_FILE_OBJECT, security.DACL_SECURITY_INFORMATION
+    )
+    acl = descriptor.GetSecurityDescriptorDacl()
+    assert any(
+        windows._is_everyone_restriction_deny(security, acl.GetAce(index))
+        for index in range(acl.GetAceCount())
+    )
     manager.restore("Promotions", snapshot, _OPERATION_ID)
     assert manager.inspect("Promotions", True) == snapshot
     assert (folder / "fixture.bin").read_bytes() == b"promotion fixture"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native NTFS ACLs")
+def test_native_windows_legacy_write_deny_can_be_upgraded_synthetically(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "legacy-restricted"
+    folder.mkdir()
+    permissions = WindowsPermissions()
+    security, _ = permissions._modules()
+    descriptor = security.GetNamedSecurityInfo(
+        str(folder),
+        security.SE_FILE_OBJECT,
+        security.DACL_SECURITY_INFORMATION | security.OWNER_SECURITY_INFORMATION,
+    )
+    original_acl = descriptor.GetSecurityDescriptorDacl()
+    everyone = security.ConvertStringSidToSid("S-1-1-0")
+    old_entry = {
+        "AccessPermissions": host_module._WINDOWS_WRITE_MASK,
+        "AccessMode": security.DENY_ACCESS,
+        "Inheritance": security.OBJECT_INHERIT_ACE | security.CONTAINER_INHERIT_ACE,
+        "Trustee": {
+            "TrusteeForm": security.TRUSTEE_IS_SID,
+            "TrusteeType": security.TRUSTEE_IS_WELL_KNOWN_GROUP,
+            "Identifier": everyone,
+        },
+    }
+    original_acl.SetEntriesInAcl([old_entry])
+    security.SetNamedSecurityInfo(
+        str(folder), security.SE_FILE_OBJECT, security.DACL_SECURITY_INFORMATION,
+        None, None, original_acl, None,
+    )
+
+    try:
+        legacy = permissions.inspect(folder)
+        assert legacy["supported"] is True
+        assert legacy["restricted"] is True
+        permissions.restrict(folder)
+        upgraded = permissions.inspect(folder)
+        assert upgraded["supported"] is True
+        assert upgraded["restricted"] is True
+    finally:
+        security.SetFileSecurity(str(folder), security.DACL_SECURITY_INFORMATION, descriptor)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires native NTFS permissions")
+def test_windows_flyers_guard_is_verifiable_idempotent_and_reversible(tmp_path):
+    permissions = WindowsPermissions()
+    manager, instance = _host(tmp_path, permissions)
+    folder = instance / "Flyers"
+    folder.mkdir()
+    (folder / "payload").write_bytes(b"preserve on restore")
+    parent = permissions.inspect(instance)
+    snapshot = manager.inspect("Flyers", True)
+    assert snapshot["guard"] is True and snapshot["supported"]
+    assert "guard" not in manager.inspect("Flyers", False)
+    try:
+        manager.apply("Flyers", True, snapshot, _OPERATION_ID)
+        marker, = folder.iterdir()
+        assert marker.name == f".bst-root-gui-{_OPERATION_ID}.guard" and marker.stat().st_size == 0
+        assert marker.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+        with pytest.raises(PermissionError):
+            (folder / "file").write_bytes(b"write denied")
+        with pytest.raises(PermissionError):
+            marker.unlink()
+        current = manager.inspect("Flyers", True)
+        assert current["empty"] and current["restricted"] and current["content"]["entries"] == 1
+        manager.apply("Flyers", True, snapshot, _OPERATION_ID)
+        assert manager.inspect("Flyers", True) == current
+        assert permissions.inspect(instance) == parent
+    finally:
+        manager.restore("Flyers", snapshot, _OPERATION_ID)
+    assert manager.inspect("Flyers", True) == snapshot
+    assert (folder / "payload").read_bytes() == b"preserve on restore"
+    assert permissions.inspect(instance) == parent
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires native NTFS permissions")
+@pytest.mark.parametrize("conflict", ["data", "replaced", "extra"])
+def test_flyers_restore_preserves_unrelated_or_modified_files(tmp_path, conflict):
+    permissions = WindowsPermissions()
+    manager, instance = _host(tmp_path, permissions)
+    folder = instance / "Flyers"
+    folder.mkdir()
+    original = folder / "original.dat"
+    original.write_bytes(b"original")
+    snapshot = manager.inspect("Flyers", True)
+    manager.apply("Flyers", True, snapshot, _OPERATION_ID)
+    root, _ = manager._operation_paths("Flyers", _OPERATION_ID)
+    try:
+        marker, = folder.iterdir()
+    finally:
+        permissions.clone(root / "original", folder, snapshot["permissions"])
+    # Simulate a user editing this test folder after removing the restrictions.
+    permissions.release_guard(marker)
+    if conflict == "data":
+        marker.write_bytes(b"new work")
+    elif conflict == "replaced":
+        marker.rename(tmp_path / "saved-marker")
+        marker.touch()
+    else:
+        (folder / "new.dat").write_bytes(b"unrelated")
+    before = {p.name: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()}
+    with pytest.raises(HostFolderError, match="guard|unexpected"):
+        manager.restore("Flyers", snapshot, _OPERATION_ID)
+    assert before == {p.name: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()}
+    assert (root / "original" / original.name).read_bytes() == b"original"
+
+
+def test_resume_restore_after_original_folder_was_moved_back(tmp_path, monkeypatch):
+    manager, instance = _host(tmp_path)
+    folder = _seed_folder(instance)
+    snapshot = manager.inspect("Promotions", True)
+    manager.apply("Promotions", True, snapshot, _OPERATION_ID)
+    root, placeholder = manager._operation_paths("Promotions", _OPERATION_ID)
+
+    def interrupt(path):
+        assert path == root and not (root / "original").exists()
+        assert not placeholder.exists() and manager.inspect("Promotions", True) == snapshot
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "_cleanup_empty_backup_root", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            manager.restore("Promotions", snapshot, _OPERATION_ID)
+
+    assert (root / "manifest.json").is_file()
+    (folder / "extra").write_bytes(b"preserve")
+    with pytest.raises(HostFolderError, match="missing"):
+        manager.restore("Promotions", snapshot, _OPERATION_ID)
+    assert (folder / "extra").read_bytes() == b"preserve"
+    (folder / "extra").unlink()
+    placeholder.mkdir()
+    with pytest.raises(HostFolderError, match="missing"):
+        manager.restore("Promotions", snapshot, _OPERATION_ID)
+    placeholder.rmdir()
+    manager.restore("Promotions", snapshot, _OPERATION_ID)
+    manager.restore("Promotions", snapshot, _OPERATION_ID)
+    assert not root.exists() and manager.inspect("Promotions", True) == snapshot
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires native NTFS permissions")
+@pytest.mark.parametrize("resume", ["apply", "restore", "unexpected", "changed"])
+def test_interrupted_guard_creation_only_resumes_own_empty_file(tmp_path, monkeypatch, resume):
+    manager, instance = _host(tmp_path, WindowsPermissions())
+    folder = instance / "Flyers"
+    folder.mkdir()
+    (folder / "payload").write_bytes(b"original")
+    snapshot = manager.inspect("Flyers", True)
+    root, _ = manager._operation_paths("Flyers", _OPERATION_ID)
+    write = manager._write_manifest
+
+    def interrupt(path, manifest):
+        if "guard_identity" in manifest:
+            raise KeyboardInterrupt
+        write(path, manifest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "_write_manifest", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            manager.apply("Flyers", True, snapshot, _OPERATION_ID)
+
+    pending = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert pending["stage"] == "placeholder_ready" and "guard_identity" not in pending
+    marker, = folder.iterdir()
+    if resume in {"unexpected", "changed"}:
+        new_data = folder / "new" if resume == "unexpected" else marker
+        new_data.write_bytes(b"preserve")
+        with pytest.raises(HostFolderError, match="guard|unexpected"):
+            manager.restore("Flyers", snapshot, _OPERATION_ID)
+        with pytest.raises(HostFolderError, match="guard|unexpected"):
+            manager.apply("Flyers", True, snapshot, _OPERATION_ID)
+        assert new_data.read_bytes() == b"preserve"
+        assert (root / "original" / "payload").read_bytes() == b"original"
+        return
+    if resume == "apply":
+        manager.apply("Flyers", True, snapshot, _OPERATION_ID)
+        assert marker.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+        assert manager.inspect("Flyers", True)["restricted"]
+    manager.restore("Flyers", snapshot, _OPERATION_ID)
+    assert manager.inspect("Flyers", True) == snapshot
+    assert (folder / "payload").read_bytes() == b"original"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires native NTFS permissions")
+def test_interrupted_flyers_guard_before_permissions_can_be_restored(tmp_path, monkeypatch):
+    permissions = WindowsPermissions()
+    manager, instance = _host(tmp_path, permissions)
+    folder = instance / "Flyers"
+    folder.mkdir()
+    snapshot = manager.inspect("Flyers", True)
+
+    def interrupt(path):
+        assert next(path.iterdir()).name.endswith(".guard")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(permissions, "restrict", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        manager.apply("Flyers", True, snapshot, _OPERATION_ID)
+    manager.restore("Flyers", snapshot, _OPERATION_ID)
+    assert manager.inspect("Flyers", True) == snapshot
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires native macOS permissions")

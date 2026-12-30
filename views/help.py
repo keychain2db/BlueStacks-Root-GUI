@@ -125,18 +125,27 @@ instance's Download folder so you can flash it from the Kyubi app.</p>
 
 _PRIVACY = """
 <h3>Debloating</h3>
-<p>Tick the instances you want and choose <b>Preview cleanup</b>. Essential
-checks promotions and ads. Extended also checks optional apps, including Home,
-accounts and billing. Protected or unverified apps are skipped. <b>Customize</b>
-lets you keep individual packages, change folder targets, or select app data
-and write restrictions. Use <b>Profiles</b> to save, import or export choices.</p>
+<p><b>Extended Debloat</b> starts selected. It checks promotions, ads and
+optional apps, including Home, accounts and billing. Essential checks promotions
+and ads. Tick the instances you want and choose <b>Preview cleanup</b>.
+Protected or unverified files are skipped. Write restrictions start on and
+app data stays unchecked. Use <b>Customize</b> to change these choices and
+<b>Profiles</b> to save, import or export them.</p>
 <p>Preview leaves files and settings alone. If a player needs preparation,
 review that first, then check the exact files. A shared setting requires
 every affected instance to be selected. Keep the config unlocked only when
 a reviewed setting change is needed. The tool restores temporary settings.</p>
-<p>Removing Home requires a working replacement. Choose an installed Home in
-Android or use <b>Get KISS</b> or <b>Local APK</b>. Check the signer and
-confirm your selection in Android. Cleanup stops if the new Home does not open.</p>
+<p>Extended and selections that include Launcher 3 enable automatic KISS.
+A working third-party Home stays in place. The app can reuse an installed,
+enabled KISS. If KISS is missing, it verifies and installs a compatible
+stable release from F-Droid when needed.
+Choose <b>Local APK</b> to supply a file or <b>Get KISS</b> to save a copy.
+Check the signer in the review. If Android asks, confirm the new Home.</p>
+<p>The original launcher stays available until its replacement opens and
+remains the default. Some players need a reversible Launcher 3 setting to
+keep Home across restarts. If switching fails, the app tries to restore Home
+before continuing independent cleanup. Use <b>Restore backup</b> if recovery
+needs attention.</p>
 <p>App data can include saves and accounts. Write restrictions can block updates.
 Backups remain on the same storage. Close the player and use <b>Restore backup</b>
 to review recovery, including after an interruption. Conflicting files are kept.

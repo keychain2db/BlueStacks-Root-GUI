@@ -21,6 +21,8 @@ from .model import FOLDERS
 _OPERATION_ID = re.compile(r"^[0-9a-f]{32}$")
 _REPARSE_POINT = 0x400
 _WINDOWS_WRITE_MASK = 0x0002 | 0x0004 | 0x0010 | 0x0100
+_WINDOWS_DELETE_MASK = 0x00010000 | 0x0040  # DELETE and FILE_DELETE_CHILD on this folder only
+_WINDOWS_RESTRICTION_MASK = _WINDOWS_WRITE_MASK | _WINDOWS_DELETE_MASK
 _MAX_TREE_ENTRIES = 100_000
 _MAX_TREE_BYTES = 512 * 1024 * 1024
 _MANIFEST_NAME = "manifest.json"
@@ -314,21 +316,60 @@ class WindowsPermissions:
         return prefix.replace("AI", "")
 
     @staticmethod
-    def _is_everyone_write_deny(win32security: Any, ace: Any) -> bool:
+    def _everyone_deny_mask(win32security: Any, ace: Any) -> Optional[int]:
         try:
             ace_type, _ = ace[0]
             deny_types = {
                 win32security.ACCESS_DENIED_ACE_TYPE,
                 getattr(win32security, "ACCESS_DENIED_OBJECT_ACE_TYPE", -1),
             }
-            if ace_type not in deny_types or int(ace[1]) & _WINDOWS_WRITE_MASK != _WINDOWS_WRITE_MASK:
-                return False
+            if ace_type not in deny_types:
+                return None
             sid = next(
                 item for item in reversed(ace[2:]) if item.__class__.__name__ == "PySID"
             )
-            return win32security.ConvertSidToStringSid(sid) == "S-1-1-0"
+            return int(ace[1]) if win32security.ConvertSidToStringSid(sid) == "S-1-1-0" else None
         except (StopIteration, TypeError, ValueError):
-            return False
+            return None
+
+    @classmethod
+    def _is_everyone_write_deny(cls, win32security: Any, ace: Any) -> bool:
+        mask = cls._everyone_deny_mask(win32security, ace)
+        return mask is not None and mask & _WINDOWS_WRITE_MASK == _WINDOWS_WRITE_MASK
+
+    @classmethod
+    def _is_everyone_restriction_deny(cls, win32security: Any, ace: Any) -> bool:
+        mask = cls._everyone_deny_mask(win32security, ace)
+        return mask is not None and mask & _WINDOWS_RESTRICTION_MASK == _WINDOWS_RESTRICTION_MASK
+
+    @classmethod
+    def _is_everyone_delete_deny(cls, win32security: Any, ace: Any) -> bool:
+        mask = cls._everyone_deny_mask(win32security, ace)
+        return mask is not None and mask & _WINDOWS_DELETE_MASK == _WINDOWS_DELETE_MASK
+
+    @classmethod
+    def _acl_has_full_restriction(cls, win32security: Any, acl: Any) -> bool:
+        if any(
+            cls._is_everyone_restriction_deny(win32security, acl.GetAce(index))
+            for index in range(acl.GetAceCount())
+        ):
+            return True
+        explicit = [
+            acl.GetAce(index)
+            for index in range(acl.GetAceCount())
+            if not acl.GetAce(index)[0][1] & win32security.INHERITED_ACE
+        ]
+        masks = [
+            mask
+            for ace in explicit
+            if (mask := cls._everyone_deny_mask(win32security, ace)) is not None
+        ]
+        return (
+            len(explicit) == 2
+            and len(masks) == 2
+            and all(mask & ~_WINDOWS_RESTRICTION_MASK == 0 for mask in masks)
+            and masks[0] | masks[1] == _WINDOWS_RESTRICTION_MASK
+        )
 
     def _read(self, path: Path) -> tuple[Any, Any, str, dict[str, Any]]:
         win32security, ntsecuritycon = self._modules()
@@ -362,19 +403,30 @@ class WindowsPermissions:
                 inherited_only = False
                 break
         prefix, _ = self._sddl_aces(sddl)
-        restricted = any(
-            self._is_everyone_write_deny(win32security, acl.GetAce(index))
-            for index in range(acl.GetAceCount())
-        )
         explicit_aces = [
             acl.GetAce(index)
             for index in range(acl.GetAceCount())
             if not acl.GetAce(index)[0][1] & win32security.INHERITED_ACE
         ]
-        recognized_restriction = (
-            len(explicit_aces) == 1
-            and self._is_everyone_write_deny(win32security, explicit_aces[0])
+        explicit_deny_masks = [
+            mask
+            for ace in explicit_aces
+            if (mask := self._everyone_deny_mask(win32security, ace)) is not None
+        ]
+        legacy_pair = (
+            len(explicit_aces) == 2
+            and len(explicit_deny_masks) == 2
+            and all(mask & ~_WINDOWS_RESTRICTION_MASK == 0 for mask in explicit_deny_masks)
+            and explicit_deny_masks[0] | explicit_deny_masks[1] == _WINDOWS_RESTRICTION_MASK
         )
+        recognized_restriction = (
+            (len(explicit_aces) == 1 and self._is_everyone_write_deny(win32security, explicit_aces[0]))
+            or legacy_pair
+        )
+        restricted = any(
+            self._is_everyone_write_deny(win32security, acl.GetAce(index))
+            for index in range(acl.GetAceCount())
+        ) or legacy_pair
         supported = inherited_only or recognized_restriction
         prefix = self._normalized_dacl_prefix(prefix)
         return win32security, ntsecuritycon, sddl, {
@@ -422,12 +474,27 @@ class WindowsPermissions:
         ):
             raise HostFolderError("The replacement folder permissions differ from the original.")
 
+    def release_guard(self, path: Path) -> None:
+        """Undo read-only on our verified file after restoring its parent ACL."""
+        if not path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+            return
+        security, _ = self._modules()
+        # SetFileSecurity on a folder need not propagate to existing files.
+        # Restore inheritance on this one app-owned file, never its siblings.
+        try:
+            security.SetNamedSecurityInfo(
+                str(path), security.SE_FILE_OBJECT,
+                security.DACL_SECURITY_INFORMATION | security.UNPROTECTED_DACL_SECURITY_INFORMATION,
+                None, None, security.ACL(), None,
+            )
+            path.chmod(stat.S_IWRITE)
+        except Exception as exc:
+            raise HostFolderError("Cannot remove the read-only Flyers guard. Check folder access.") from exc
+
     def restrict(self, path: Path) -> None:
         win32security, ntsecuritycon, _, state = self._read(path)
         if not state.get("supported"):
             raise HostFolderError("Folder ACL is unsupported for safe restriction.")
-        if state["restricted"]:
-            return
         try:
             descriptor = win32security.GetNamedSecurityInfo(
                 str(path),
@@ -435,9 +502,23 @@ class WindowsPermissions:
                 win32security.DACL_SECURITY_INFORMATION,
             )
             acl = descriptor.GetSecurityDescriptorDacl()
+            if self._acl_has_full_restriction(win32security, acl):
+                return
             everyone = win32security.ConvertStringSidToSid("S-1-1-0")
+            explicit_aces = [
+                acl.GetAce(index)
+                for index in range(acl.GetAceCount())
+                if not acl.GetAce(index)[0][1] & win32security.INHERITED_ACE
+            ]
+            legacy_write_deny = (
+                len(explicit_aces) == 1
+                and self._is_everyone_write_deny(win32security, explicit_aces[0])
+                and not self._is_everyone_restriction_deny(win32security, explicit_aces[0])
+            )
             entry = {
-                "AccessPermissions": _WINDOWS_WRITE_MASK,
+                "AccessPermissions": (
+                    _WINDOWS_DELETE_MASK if legacy_write_deny else _WINDOWS_RESTRICTION_MASK
+                ),
                 "AccessMode": win32security.DENY_ACCESS,
                 "Inheritance": win32security.OBJECT_INHERIT_ACE
                 | win32security.CONTAINER_INHERIT_ACE,
@@ -459,45 +540,61 @@ class WindowsPermissions:
             )
         except Exception as exc:
             raise HostFolderError(f"Could not apply the Everyone write restriction: {exc}") from exc
-        if not self.inspect(path)["restricted"]:
+        win32security, _, _, _ = self._read(path)
+        descriptor = win32security.GetNamedSecurityInfo(
+            str(path),
+            win32security.SE_FILE_OBJECT,
+            win32security.DACL_SECURITY_INFORMATION,
+        )
+        if not self._acl_has_full_restriction(
+            win32security, descriptor.GetSecurityDescriptorDacl()
+        ):
             raise HostFolderError("The Windows write restriction could not be verified.")
 
     def verify_after(self, path: Path, snapshot: dict[str, Any], restrict: bool) -> None:
         actual = self.inspect(path)
         baseline_hash = snapshot.get("acl_sha256")
-        baseline_restricted = bool(snapshot.get("restricted"))
-        if restrict and not baseline_restricted:
-            win32security, _, sddl, _ = self._read(path)
-            descriptor = win32security.GetNamedSecurityInfo(
-                str(path),
-                win32security.SE_FILE_OBJECT,
-                win32security.DACL_SECURITY_INFORMATION,
-            )
-            acl = descriptor.GetSecurityDescriptorDacl()
-            added = [
-                acl.GetAce(index)
-                for index in range(acl.GetAceCount())
-                if not acl.GetAce(index)[0][1] & win32security.INHERITED_ACE
-                and self._is_everyone_write_deny(win32security, acl.GetAce(index))
-            ]
-            raw_entries = self._acl_entries(win32security, acl)
-            if len(added) != 1:
-                raise HostFolderError("The Windows write restriction could not be isolated and verified.")
-            added_entry = self._ace_entry(win32security, added[0])
-            if added_entry not in raw_entries:
-                raise HostFolderError("The Windows write restriction ACE could not be identified.")
-            raw_entries.remove(added_entry)
-            prefix, _ = self._sddl_aces(sddl)
-            prefix = self._normalized_dacl_prefix(prefix)
+        if not restrict:
+            if actual.get("acl_sha256") != baseline_hash:
+                raise HostFolderError("Windows ACL changed beyond the reviewed snapshot.")
+            return
+        win32security, _, sddl, _ = self._read(path)
+        descriptor = win32security.GetNamedSecurityInfo(
+            str(path),
+            win32security.SE_FILE_OBJECT,
+            win32security.DACL_SECURITY_INFORMATION,
+        )
+        acl = descriptor.GetSecurityDescriptorDacl()
+        if not self._acl_has_full_restriction(win32security, acl):
+            raise HostFolderError("The Windows write and delete restriction is missing.")
+        if actual.get("acl_sha256") == baseline_hash:
+            return
+        added = [
+            acl.GetAce(index)
+            for index in range(acl.GetAceCount())
+            if not acl.GetAce(index)[0][1] & win32security.INHERITED_ACE
+            and self._is_everyone_delete_deny(win32security, acl.GetAce(index))
+        ]
+        raw_entries = self._acl_entries(win32security, acl)
+        if len(added) != 1:
+            raise HostFolderError("The Windows restriction change could not be isolated and verified.")
+        added_entry = self._ace_entry(win32security, added[0])
+        if added_entry not in raw_entries:
+            raise HostFolderError("The Windows restriction ACE could not be identified.")
+        raw_entries.remove(added_entry)
+        prefix = self._normalized_dacl_prefix(self._sddl_aces(sddl)[0])
+        remaining_hash = hashlib.sha256(
+            (prefix + "\n" + "\n".join(sorted(raw_entries))).encode("utf-8")
+        ).hexdigest()
+        if remaining_hash != baseline_hash and snapshot.get("inherited_only") is False:
+            ace = added[0]
+            legacy_ace = (ace[0], _WINDOWS_WRITE_MASK, *ace[2:])
+            raw_entries.append(self._ace_entry(win32security, legacy_ace))
             remaining_hash = hashlib.sha256(
                 (prefix + "\n" + "\n".join(sorted(raw_entries))).encode("utf-8")
             ).hexdigest()
-            if remaining_hash != baseline_hash:
-                raise HostFolderError("Windows ACL changed beyond the requested write restriction.")
-        elif actual.get("acl_sha256") != baseline_hash:
+        if remaining_hash != baseline_hash:
             raise HostFolderError("Windows ACL changed beyond the reviewed snapshot.")
-        if restrict and not actual.get("restricted"):
-            raise HostFolderError("The Windows write restriction is missing.")
 
 
 class MacPermissions:
@@ -651,6 +748,11 @@ class HostFolders:
             "content",
             "permissions",
         }
+        if isinstance(snapshot, dict) and "guard" in snapshot:
+            if (snapshot["guard"] is not True or folder != "Flyers" or not restrict
+                    or not isinstance(self.permissions, WindowsPermissions)):
+                raise HostFolderError("Unexpected folder guard request.")
+            required.add("guard")
         if not isinstance(snapshot, dict) or set(snapshot) != required:
             raise HostFolderError("Host folder snapshot fields do not match the supported schema.")
         if snapshot.get("schema") != 1 or snapshot.get("engine") != str(self.engine):
@@ -722,6 +824,24 @@ class HostFolders:
         if _is_reparse_point(info):
             raise HostFolderError(f"Links and reparse points are not supported: {path}")
         observation = self._observe(path)
+        if folder == "Flyers" and isinstance(self.permissions, WindowsPermissions):
+            # On startup some players delete and recreate an empty Flyers folder
+            # via DELETE_CHILD on its parent. Do not change the parent's ACL.
+            if restrict and not observation["restricted"]:
+                snapshot["guard"] = True
+            if observation["content"]["entries"] == 1:
+                entry = next(path.iterdir(), None)
+                match = entry and re.fullmatch(r"\.bst-root-gui-([a-f0-9]{32})\.guard", entry.name)
+                if match:
+                    root, _ = self._operation_paths(folder, match[1])
+                    if not self._check_backup_root(root):
+                        raise HostFolderError("The Flyers guard has no matching recovery folder.")
+                    manifest = self._read_manifest(root, match[1])
+                    if not manifest or manifest.get("instance") != self.instance:
+                        raise HostFolderError("The Flyers guard has no matching recovery record.")
+                    self._verified_guard(path, manifest)
+                    # The tree fingerprint still covers the guard's name and bytes.
+                    observation["empty"] = True
         snapshot.update({"exists": True, **observation})
         return snapshot
 
@@ -859,6 +979,67 @@ class HostFolders:
         ):
             raise HostFolderError("Operation recovery manifest conflicts with the reviewed snapshot.")
 
+    @staticmethod
+    def _verified_guard(path: Path, manifest: dict[str, Any], *, binding: bool = False) -> Path:
+        """Match the one operation-specific marker in our verified replacement."""
+        identity = manifest.get("guard_identity")
+        operation = manifest.get("operation_id", "")
+        intent = (binding and "guard_identity" not in manifest
+                  and manifest.get("stage") == "placeholder_ready")
+        valid_id = (isinstance(identity, list) and len(identity) == 2
+                    and all(type(number) is int for number in identity))
+        if (path.name != "Flyers" or manifest.get("folder") != "Flyers"
+                or not isinstance(operation, str) or not _OPERATION_ID.fullmatch(operation)
+                or not (valid_id or intent)
+                or not isinstance(manifest.get("snapshot"), dict)
+                or manifest["snapshot"].get("guard") is not True
+                or _identity(path) != manifest.get("placeholder_identity")):
+            raise HostFolderError("Flyers guard ownership could not be verified.")
+        guard = path / f".bst-root-gui-{operation}.guard"
+        if list(path.iterdir()) != [guard]:
+            raise HostFolderError("Flyers contains unexpected data. No files were replaced.")
+        info = guard.lstat()
+        if (_is_reparse_point(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_size != 0 or (not intent and _identity(guard) != identity)):
+            raise HostFolderError("The Flyers guard changed. No files were replaced.")
+        return guard
+
+    def _bind_guard(self, target: Path, backup_root: Path, manifest: dict[str, Any]) -> None:
+        # A power loss can interrupt creation before the file ID is recorded.
+        # Only resume the exact intent inside this operation's replacement.
+        guard = self._verified_guard(target, manifest, binding=True)
+        manifest["guard_identity"] = _identity(guard)
+        self._write_manifest(backup_root, manifest)
+
+    def _finish_replacement(self, target: Path, backup_root: Path, manifest: dict[str, Any]) -> None:
+        """Finalize or resume a replacement after its identity is durable."""
+        snapshot = manifest["snapshot"]
+        if snapshot.get("guard"):
+            if "guard_identity" not in manifest:
+                if self._directory_empty(target):
+                    guard = target / f".bst-root-gui-{manifest['operation_id']}.guard"
+                    with guard.open("xb"):
+                        pass
+                self._bind_guard(target, backup_root, manifest)
+            guard = self._verified_guard(target, manifest)
+            if not guard.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+                guard.chmod(stat.S_IREAD)
+        elif not self._directory_empty(target):
+            raise HostFolderError("Replacement folder contains data. Recovery is blocked.")
+        restrict = snapshot["restriction_requested"]
+        if restrict:
+            self.permissions.restrict(target)
+        self.permissions.verify_after(target, snapshot["permissions"], restrict)
+        if snapshot.get("guard"):
+            guard = self._verified_guard(target, manifest)
+            if not guard.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+                raise HostFolderError("The read-only Flyers guard could not be verified.")
+        elif not self._directory_empty(target):
+            raise HostFolderError("Replacement folder is not empty after cleanup.")
+        if manifest["stage"] != "applied":
+            manifest["stage"] = "applied"
+            self._write_manifest(backup_root, manifest)
+
     def apply(self, folder: str, restrict: bool, snapshot: dict[str, Any], operation_id: str) -> None:
         if not isinstance(restrict, bool):
             raise HostFolderError("Folder restriction choice must be boolean.")
@@ -928,14 +1109,7 @@ class HostFolders:
         if target_exists:
             if known_placeholder is None or not self._snapshot_matches_path(target, {"identity": known_placeholder}):
                 raise HostFolderError("The original folder path is occupied by an unrelated directory.")
-            if not self._directory_empty(target):
-                raise HostFolderError("Replacement folder contains data; recovery is blocked.")
-            if restrict and not self.permissions.inspect(target)["restricted"]:
-                self.permissions.restrict(target)
-            self.permissions.verify_after(target, snapshot["permissions"], restrict)
-            if manifest["stage"] != "applied":
-                manifest["stage"] = "applied"
-                self._write_manifest(backup_root, manifest)
+            self._finish_replacement(target, backup_root, manifest)
             return
 
         if placeholder_exists:
@@ -965,13 +1139,7 @@ class HostFolders:
             raise HostFolderError(f"Could not install the empty replacement folder: {exc}") from exc
         if not self._snapshot_matches_path(target, {"identity": placeholder_identity}):
             raise HostFolderError("Replacement folder identity changed during installation.")
-        if restrict and not self.permissions.inspect(target)["restricted"]:
-            self.permissions.restrict(target)
-        self.permissions.verify_after(target, snapshot["permissions"], restrict)
-        if not self._directory_empty(target):
-            raise HostFolderError("Replacement folder is not empty after cleanup.")
-        manifest["stage"] = "applied"
-        self._write_manifest(backup_root, manifest)
+        self._finish_replacement(target, backup_root, manifest)
 
     def restore(self, folder: str, snapshot: dict[str, Any], operation_id: str) -> None:
         self._check_snapshot(folder, bool(snapshot.get("restriction_requested")), snapshot)
@@ -1000,7 +1168,9 @@ class HostFolders:
         data = backup_root / _DATA_NAME
         data_exists = data.exists()
         if not data_exists:
-            if manifest["stage"] == "prepared" and self._matches_original(target, snapshot):
+            # A previous Restore may have been interrupted between moving
+            # the exact original back and retiring the operation manifest.
+            if not placeholder.exists() and self._matches_original(target, snapshot):
                 self._cleanup_empty_backup_root(backup_root)
                 return
             raise HostFolderError("Verified folder backup is missing; restore cannot continue.")
@@ -1013,9 +1183,20 @@ class HostFolders:
                 target, {"identity": known_placeholder}
             ):
                 raise HostFolderError("Restore target contains an unrelated folder; no data was replaced.")
-            if not self._directory_empty(target):
+            has_guard = snapshot.get("guard") and not self._directory_empty(target)
+            if has_guard:
+                if "guard_identity" not in manifest:
+                    self._bind_guard(target, backup_root, manifest)
+                self._verified_guard(target, manifest)
+            elif not self._directory_empty(target):
                 raise HostFolderError("Replacement folder contains data; restore is blocked.")
             self.permissions.clone(data, target, snapshot["permissions"])
+            if has_guard:
+                guard = self._verified_guard(target, manifest)
+                if not isinstance(self.permissions, WindowsPermissions):
+                    raise HostFolderError("Unexpected folder guard adapter.")
+                self.permissions.release_guard(guard)
+                self._verified_guard(target, manifest).unlink()
             self._remove_empty(target, known_placeholder)
         if placeholder.exists():
             _check_path_chain(placeholder)

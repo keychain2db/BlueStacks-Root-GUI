@@ -32,7 +32,7 @@ def players(tmp_path, monkeypatch):
     monkeypatch.setattr(session.instance_handler, "launch_instance",
                         lambda install, name: running.add(name))
     monkeypatch.setattr(session.CleanupSession, "_device", lambda self, entry: SimpleNamespace(
-        connected=lambda: True, sdk=29, probe=lambda: "boot-" + entry.name,
+        connected=lambda: True, sdk=29, root_available=True, probe=lambda: "boot-" + entry.name,
         power_off=lambda: running.discard(entry.name)))
     return adapter, Path(inst["config_path"]), running
 
@@ -78,8 +78,8 @@ def test_refused_root_can_close_the_started_player_and_restore_config(players, t
     original = config.read_bytes()
     attempts = []
 
-    def denied():
-        attempts.append(1)
+    def denied(*, require_root=True):
+        attempts.append(require_root)
         raise session.AccessRequired("Root request declined.")
 
     monkeypatch.setattr(session.CleanupSession, "_device", lambda *a: SimpleNamespace(
@@ -88,7 +88,7 @@ def test_refused_root_can_close_the_started_player_and_restore_config(players, t
     keys = tuple(adapter.discover())
     result = engine.execute(engine.preview(keys, Profile()))
     assert set(result.retry) == set(keys)
-    assert attempts == [1]
+    assert attempts == [True, False]
     assert not running and config.read_bytes() == original
     assert all(record.state == "restored" for record in engine.journal.records())
 

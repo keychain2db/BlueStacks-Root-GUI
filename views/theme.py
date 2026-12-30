@@ -112,14 +112,28 @@ QDialog#DebloatEditor QCheckBox::indicator:unchecked {
     border: 1px solid %(primary)s;
     border-radius: 2px;
 }
+QDialog#DebloatEditor QHeaderView::section {
+    background-color: %(header)s;
+    color: %(text)s;
+    border: none;
+    border-bottom: 1px solid %(divider)s;
+    font-weight: 600;
+    padding: 5px 6px;
+}
+QDialog#DebloatEditor QTreeWidget::item { padding: 3px 5px; }
+QDialog#DebloatEditor QTreeWidget QComboBox { padding: 2px 4px; }
 QGroupBox#DebloatSection QComboBox { padding: 4px; }
 QGroupBox#DebloatSection QPushButton:focus { border: 2px solid %(primary)s; }
 QPushButton#DebloatPrimary:focus { border: 2px solid %(on_primary)s; }
 """
 
 _THEMES = {
-    LIGHT: _LIGHT_QSS + _DEBLOAT_QSS % dict(primary="#005fb8", on_primary="#ffffff", hover="#004c95"),
-    DARK: _DARK_QSS + _DEBLOAT_QSS % dict(primary="#60cdff", on_primary="#0a0a0a", hover="#95dfff"),
+    LIGHT: _LIGHT_QSS + _DEBLOAT_QSS % dict(
+        primary="#005fb8", on_primary="#ffffff", hover="#004c95",
+        header="#eaeef2", text="#1a1a1a", divider="#cdcdcd"),
+    DARK: _DARK_QSS + _DEBLOAT_QSS % dict(
+        primary="#60cdff", on_primary="#0a0a0a", hover="#95dfff",
+        header="#303030", text="#ffffff", divider="#515151"),
 }
 
 # Colours for the macOS-only rules, matching each theme's existing buttons.

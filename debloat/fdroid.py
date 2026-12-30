@@ -8,6 +8,7 @@ large index transfer. No unsigned or stale release is used as a fallback.
 from __future__ import annotations
 
 import base64
+import errno
 import gzip
 import hashlib
 import http.client
@@ -15,6 +16,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -118,7 +120,7 @@ if hashlib.sha256(_FDROID_PUBLIC_KEY).hexdigest() != _FDROID_PUBLIC_KEY_SHA256:
 _HEX_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _SAFE_APK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\.apk\Z")
 _PRERELEASE = re.compile(
-    r"(?:^|[._+-])(?:alpha|beta|rc|preview|pre|nightly|dev|snapshot)(?:[._+-]|\d|$)",
+    r"(?<![a-z])(?:alpha|beta|rc|preview|pre|nightly|dev|snapshot)(?![a-z])",
     re.IGNORECASE,
 )
 
@@ -270,13 +272,25 @@ def _validate_response_url(url: str) -> None:
         raise DownloadError("F-Droid redirected to an unsupported download host.")
 
 
+def _open_response(request):
+    try:
+        return urllib.request.urlopen(request, timeout=_TIMEOUT_SECONDS)
+    except FileNotFoundError as exc:
+        # Some packaged Python runtimes need a separate TLS policy file.
+        # Retrying the network cannot repair missing application files.
+        raise DownloadError(
+            "A file needed to start HTTPS is missing. Repair the app installation "
+            "or choose a verified local APK."
+        ) from exc
+
+
 def _read_response(url: str, *, max_bytes: int, label: str, progress=None,
                    cancelled=None, allow_gzip: bool = False,
                    expected_size: int | None = None) -> bytes:
     headers = {"User-Agent": "BlueStacks-Root-GUI KISS verifier", "Accept": "application/json"}
     headers["Accept-Encoding"] = "gzip" if allow_gzip else "identity"
     request = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(request, timeout=_TIMEOUT_SECONDS) as response:
+    with _open_response(request) as response:
         _validate_response_url(response.geturl())
         encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
         try:
@@ -333,10 +347,41 @@ class _RetryableTransfer(Exception):
         self.integrity = integrity
 
 
+def _retry_or_raise(label: str, exc: Exception, attempt: int, progress) -> None:
+    """Share bounded retry policy and path-free diagnostics across both transfers."""
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(exc, urllib.error.HTTPError):
+        reason = f"F-Droid returned HTTP {exc.code}. Try again later or use a verified local APK."
+        if 400 <= exc.code < 500 and exc.code not in (408, 429):
+            raise DownloadError(reason) from exc
+    elif isinstance(cause, ssl.SSLCertVerificationError):
+        raise DownloadError(
+            "Cannot verify F-Droid's certificate. Check the system clock and secure connection."
+        ) from exc
+    elif isinstance(cause, PermissionError):
+        raise DownloadError("Access denied. Check the temporary folder and download location.") from exc
+    elif isinstance(cause, OSError) and cause.errno == errno.ENOSPC:
+        raise DownloadError("Not enough free space. Free disk space before downloading KISS.") from exc
+    elif isinstance(cause, (TimeoutError, socket.timeout)):
+        reason = "The connection timed out. Check your network and retry."
+    elif isinstance(exc, _RetryableTransfer):
+        reason = f"{exc} Refresh the preview before retrying."
+    elif isinstance(exc, (http.client.IncompleteRead, EOFError, zlib.error, gzip.BadGzipFile)):
+        reason = "F-Droid sent incomplete or damaged data. Check the connection and retry."
+    else:
+        reason = "Check the connection and retry, or choose a verified local APK."
+
+    if attempt + 1 >= _ATTEMPTS:
+        if isinstance(exc, _RetryableTransfer) and exc.integrity:
+            raise SignatureError("F-Droid index failed the signed size or SHA-256 check.") from exc
+        raise DownloadError(f"{label} failed after {_ATTEMPTS} attempts. {reason}") from exc
+    _progress(progress, f"{label} interrupted, retrying ({attempt + 2}/{_ATTEMPTS}).")
+    time.sleep(_BACKOFF_SECONDS[attempt])
+
+
 def _fetch_bytes(url: str, *, max_bytes: int, label: str, progress=None,
                  cancelled=None, allow_gzip: bool = False,
                  expected_size: int | None = None, expected_sha256: str | None = None) -> bytes:
-    last_error: Exception | None = None
     for attempt in range(_ATTEMPTS):
         _check_cancelled(cancelled)
         try:
@@ -355,15 +400,8 @@ def _fetch_bytes(url: str, *, max_bytes: int, label: str, progress=None,
         except (urllib.error.URLError, urllib.error.HTTPError, http.client.IncompleteRead,
                 OSError, EOFError, TimeoutError, socket.timeout, zlib.error,
                 _RetryableTransfer) as exc:
-            last_error = exc
-            if attempt + 1 == _ATTEMPTS:
-                break
-            _progress(progress, f"{label} interrupted; retrying ({attempt + 2}/{_ATTEMPTS}).")
-            time.sleep(_BACKOFF_SECONDS[attempt])
-    if (expected_sha256 is not None and isinstance(last_error, _RetryableTransfer)
-            and last_error.integrity):
-        raise SignatureError("F-Droid index failed the signed size or SHA-256 check.") from last_error
-    raise DownloadError(f"{label} failed after {_ATTEMPTS} attempts. Check the connection and retry.") from last_error
+            _retry_or_raise(label, exc, attempt, progress)
+    raise DownloadError(f"{label} could not be started.")
 
 
 def _parse_entry(raw: bytes) -> tuple[str, int, str]:
@@ -409,7 +447,8 @@ def _manifest_release(package: str, digest: str, row: object, expected_signer: s
     if (type(version_code) is not int or version_code <= 0
             or not isinstance(version, str) or not version.strip()
             or not isinstance(uses_sdk, dict)
-            or type(uses_sdk.get("minSdkVersion")) is not int):
+            or type(uses_sdk.get("minSdkVersion")) is not int
+            or uses_sdk["minSdkVersion"] <= 0):
         raise MetadataError("F-Droid KISS manifest identity or SDK requirements are invalid.")
     if (not isinstance(signer_hashes, list) or len(signer_hashes) != 1
             or not isinstance(signer_hashes[0], str)
@@ -425,9 +464,16 @@ def _manifest_release(package: str, digest: str, row: object, expected_signer: s
             or not _SAFE_APK_NAME.fullmatch(filename) or "/" in filename or "\\" in filename
             or type(size) is not int or not 0 < size <= _MAX_APK_BYTES):
         raise MetadataError("The signed KISS APK file record is invalid.")
-    max_sdk = uses_sdk.get("maxSdkVersion")
-    if max_sdk is not None and (type(max_sdk) is not int or max_sdk <= 0):
-        raise MetadataError("The signed KISS maximum SDK value is invalid.")
+    # Index v2 puts maxSdkVersion on the manifest. Accept a nested limit
+    # too, but never ignore a conflicting or invalid compatibility constraint.
+    max_sdk = None
+    for fields in (manifest, uses_sdk):
+        if "maxSdkVersion" in fields:
+            limit = fields["maxSdkVersion"]
+            if (type(limit) is not int or limit < uses_sdk["minSdkVersion"]
+                    or (max_sdk is not None and limit != max_sdk)):
+                raise MetadataError("The signed KISS maximum SDK value is invalid.")
+            max_sdk = limit
     native = manifest.get("nativecode")
     if native is None:
         abis: tuple[str, ...] = ()
@@ -456,7 +502,14 @@ def _parse_releases(raw: bytes, expected_signer: str) -> tuple[Release, ...]:
         if not isinstance(digest, str) or not _HEX_SHA256.fullmatch(digest):
             raise MetadataError("The signed KISS version digest is invalid.")
         release = _manifest_release("fr.neamar.kiss", digest, row, expected_signer)
-        if not _PRERELEASE.search(release.version):
+        # F-Droid can mark a purely numeric version as Beta. Only the
+        # default channel or an explicit stable channel is eligible.
+        channels = row.get("releaseChannels", [])
+        if (not isinstance(channels, list)
+                or any(not isinstance(channel, str) or not channel.strip() for channel in channels)):
+            raise MetadataError("The signed KISS release channel list is invalid.")
+        if (all(channel.casefold() == "stable" for channel in channels)
+                and not _PRERELEASE.search(release.version)):
             releases.append(release)
     if not releases:
         raise MetadataError("The verified F-Droid index has no stable KISS releases.")
@@ -477,6 +530,8 @@ def _verified_releases(expected_signer: str, progress=None, cancelled=None) -> t
     digest, size, index_url = _parse_entry(entry)
     with _CACHE_LOCK:
         if digest == _INDEX_CACHE_DIGEST and _INDEX_CACHE_RELEASES:
+            if any(release.signer != expected_signer for release in _INDEX_CACHE_RELEASES):
+                raise SignatureError("The cached KISS release does not use the pinned APK signer.")
             _progress(progress, "Using the verified F-Droid index cached for this session.")
             return _INDEX_CACHE_RELEASES
         _progress(progress, "Downloading the signed F-Droid KISS index.")
@@ -548,7 +603,7 @@ def _download_once(release: Release, destination: Path, progress=None, cancelled
     total = 0
     last_reported = 0
     interval = _progress_interval(release.size)
-    with urllib.request.urlopen(request, timeout=_TIMEOUT_SECONDS) as response:
+    with _open_response(request) as response:
         _validate_response_url(response.geturl())
         encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
         if encoding not in ("", "identity"):
@@ -586,7 +641,6 @@ def _download_once(release: Release, destination: Path, progress=None, cancelled
 def download_release(release: Release, destination: Path, *, progress=None,
                      cancelled=None) -> None:
     """Stream a release into an owned temporary path and verify signed bytes."""
-    last_error: Exception | None = None
     for attempt in range(_ATTEMPTS):
         _check_cancelled(cancelled)
         try:
@@ -599,11 +653,4 @@ def download_release(release: Release, destination: Path, *, progress=None,
         except (urllib.error.URLError, urllib.error.HTTPError, http.client.IncompleteRead,
                 OSError, EOFError, TimeoutError, socket.timeout, zlib.error,
                 _RetryableTransfer) as exc:
-            last_error = exc
-            if attempt + 1 == _ATTEMPTS:
-                break
-            _progress(progress, f"KISS download interrupted; retrying ({attempt + 2}/{_ATTEMPTS}).")
-            time.sleep(_BACKOFF_SECONDS[attempt])
-    raise DownloadError(
-        f"KISS download failed after {_ATTEMPTS} attempts. Check the connection and try again."
-    ) from last_error
+            _retry_or_raise("KISS download", exc, attempt, progress)

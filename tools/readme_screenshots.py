@@ -50,7 +50,8 @@ def inst(name, root=False, rw=False):
 
 
 def new_window():
-    w = MainWindow()  # its init timer never fires: we never call app.exec_()
+    # QTest.qWait processes timers. The override above keeps discovery disabled.
+    w = MainWindow()
     w.resize(W, H)
     w.move(80, 80)
     return w
@@ -124,7 +125,7 @@ shoot(w, "modules.png")
 
 # 7. Privacy uses independent selections for cleanup and the existing tracker block.
 goto(w, "privacy")
-w.resize(850, 704)
+w.resize(880, 620)
 page = w.privacy_page
 page.set_ad_status(None, total_switches=27)
 page.set_instances({T13: None, P9: None}, {T13: f"Games [{T13}]", P9: f"Work [{P9}]"})
@@ -136,28 +137,38 @@ editor.name.setText("Games")
 editor.name.deselect()
 editor.choices["com.bluestacks.home"][1].setCurrentIndex(1)
 editor.choices["gg.now.accounts"][1].setCurrentIndex(3)
-editor.resize(720, 664)
+editor.resize(755, 665)
 editor.packages.setFocus()
 shoot(editor, "privacy-profile.png")
 
-# The review is illustrative. No installed players or live settings are queried.
+# The review uses sample installed apps and folders without contacting Android.
 sample_package = "com.bluestacks.quest"
-selected = Profile(name="Games", packages=(sample_package,), folders=("Promotions",),
-                   compiled=False)
+selected = Profile(name="Games", packages=(sample_package, "com.uncube.launcher3"),
+                   folders=("Promotions",), compiled=False)
 ready = Item(
     Instance(T13, f"Games [{T13}]", "sample"),
-    (Step.create("package", sample_package, {},
+    (Step.create("home", "fr.neamar.kiss", {"source": "existing"},
+                 "Use installed Home fr.neamar.kiss. Keep com.uncube.launcher3 until "
+                 "Android confirms the selected Home opens in the foreground. Android "
+                 "will use the supported Home assignment command when allowed, then "
+                 "verify it in the foreground.\nAfter the new Home opens and stays selected, "
+                 "disable com.uncube.launcher3 for Android user 0 to keep BlueStacks "
+                 "from resetting Home on restart. Keep its APK and data. Restore backup "
+                 "will re-enable it and restore the prior Home."),
+     Step.create("package", sample_package, {},
                  f"Force-stop {sample_package}, then back up and remove these files\n"
                  f"/data/downloads/{sample_package}/base.apk"),
      Step.create("shutdown", T13, {}, "Shut down this instance and verify that it stopped."),
-     Step.create("folder", "Promotions", {}, "Back up and empty Promotions")),
+     Step.create("folder", "Promotions", {},
+                 "Back up and empty Promotions and restrict writes and deletion. "
+                 "This may prevent BlueStacks updates.")),
     ("BlueStacks 5.22.250.1015", "System disk R/W mode: Readonly (unchanged)",
      "Existing Engine patch verified.", "Android API 33. ADB, root and writable app storage verified."))
 blocked = Item(Instance(P9, f"Work [{P9}]", "sample"),
                blocked="The selected player does not own this ADB listener.")
 app.setStyleSheet(theme.stylesheet_for(theme.LIGHT))
 review = ReviewDialog(w, Plan((ready, blocked), selected))
-review.resize(650, 472)
+review.resize(750, 455)
 shoot(review, "privacy-review.png")
 app.setStyleSheet(theme.stylesheet_for(theme.DARK))
 w.resize(W, H)

@@ -52,6 +52,7 @@ class DebloatSection(QGroupBox):
     export_requested = pyqtSignal()
     browse_requested = pyqtSignal()
     download_requested = pyqtSignal()
+    cancel_transfer_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__("Debloating", parent)
@@ -60,6 +61,8 @@ class DebloatSection(QGroupBox):
         self._local = ""
         self._retry = ()
         self._busy = False
+        self._transfer_cancel_available = False
+        self._transfer_cancel_pending = False
         self._advanced = Profile(name="Advanced")
         self._previous_index = 0
         layout = QVBoxLayout(self)
@@ -151,7 +154,18 @@ class DebloatSection(QGroupBox):
         layout.addLayout(actions)
         self.status = text_label()
         self.status.setAccessibleName("Debloating status")
-        layout.addWidget(self.status)
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.addWidget(self.status, 1)
+        self.cancel_transfer = button(
+            "Cancel F-Droid transfer",
+            "Stop current or pending F-Droid metadata and APK transfers only. "
+            "Other cleanup and previously verified installs continue normally.")
+        self.cancel_transfer.setAccessibleName("Cancel F-Droid transfer")
+        self.cancel_transfer.setObjectName("DebloatCancelTransfer")
+        self.cancel_transfer.hide()
+        status_row.addWidget(self.cancel_transfer)
+        layout.addLayout(status_row)
         self.status.hide()
 
         self.customize.clicked.connect(lambda: self.edit_requested.emit(False))
@@ -165,6 +179,7 @@ class DebloatSection(QGroupBox):
         self.browse.clicked.connect(self.browse_requested.emit)
         self.download.clicked.connect(self.download_requested.emit)
         self.clear_apk.clicked.connect(lambda: self.set_local_apk(""))
+        self.cancel_transfer.clicked.connect(self.cancel_transfer_requested.emit)
         self.set_profiles([])
         self.set_instances({})
 
@@ -315,8 +330,36 @@ class DebloatSection(QGroupBox):
 
     def set_busy(self, busy):
         self._busy = busy
-        self.setEnabled(not busy)
+        for widget in (self.profiles, self.customize, self.manage, self.select_all,
+                       self.instances, self.home_row, self.preview, self.restore, self.retry):
+            widget.setEnabled(not busy)
         self._refresh()
+        self._refresh_transfer_cancel()
+
+    def set_transfer_cancel_available(self, available):
+        """Expose cancellation only for a KISS-capable F-Droid operation."""
+        self._transfer_cancel_available = bool(available)
+        self._transfer_cancel_pending = False
+        if available:
+            self.status.setText(
+                "Cancel applies to current or pending F-Droid transfers only. "
+                "Other cleanup and previously verified installs continue normally.")
+            self.status.show()
+        self._refresh_transfer_cancel()
+
+    def set_transfer_cancel_pending(self, pending=True):
+        self._transfer_cancel_pending = bool(pending)
+        if pending:
+            self.status.setText(
+                "Cancellation requested for F-Droid transfers. Other cleanup and "
+                "previously verified installs are unaffected.")
+            self.status.show()
+        self._refresh_transfer_cancel()
+
+    def _refresh_transfer_cancel(self):
+        self.cancel_transfer.setVisible(self._transfer_cancel_available)
+        self.cancel_transfer.setEnabled(
+            self._transfer_cancel_available and self._busy and not self._transfer_cancel_pending)
 
     def _refresh(self):
         profile = self.profile()

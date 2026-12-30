@@ -58,8 +58,9 @@ def test_download_success_selects_only_verified_output_and_reports_progress(
         seen.append(message)
         report(message, percent)
 
-    def save(path, *, progress):
+    def save(path, *, progress, cancelled):
         assert path == target
+        assert callable(cancelled) and not cancelled()
         progress("Verifying the signed release")
         path.write_bytes(b"fake")
         return KISS
