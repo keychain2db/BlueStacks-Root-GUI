@@ -15,12 +15,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from constants import DEBLOAT_MAX_APK_BYTES
 from payload_fetch import fetch_verified, sha256_file
 
 from .model import CATALOG
 
 PACKAGE_ID = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+")
-_MAX_APK = 256 * 1024 * 1024
+_MAX_APK = DEBLOAT_MAX_APK_BYTES
 _URL = "https://f-droid.org/repo/fr.neamar.kiss_233.apk"
 
 
@@ -100,6 +101,12 @@ def _home_filter(tree: str) -> bool:
     return False
 
 
+def protected_package(package: str) -> bool:
+    return package in CATALOG or package.startswith((
+        "android.", "com.android.", "com.google.", "com.bluestacks.", "com.uncube.", "gg.now.",
+    ))
+
+
 def _local(path: Path, digest: str, sdk: int) -> Apk:
     aapt, java, signer = _tools()
     verified = _run(java, "-jar", signer, "verify", "--print-certs",
@@ -118,7 +125,7 @@ def _local(path: Path, digest: str, sdk: int) -> Apk:
     if maximum and sdk > int(maximum[1]):
         raise RuntimeError("This launcher requires an older Android version.")
     package = identity[1]
-    if package in CATALOG or package.startswith(("android.", "com.android.", "com.google.")):
+    if protected_package(package):
         raise RuntimeError("Choose a launcher outside the protected and cleanup packages.")
     if package == KISS.package and fingerprints[0].lower() != KISS.signer:
         raise RuntimeError("This KISS signer conflicts with the verified F-Droid signer.")

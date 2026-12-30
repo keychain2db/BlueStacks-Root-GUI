@@ -13,12 +13,15 @@ from typing import Callable
 
 import adb_handler
 
-from .apk import PACKAGE_ID
-from .model import CATALOG
+from .apk import PACKAGE_ID, protected_package
 
 
 class ConnectionRequired(RuntimeError):
     """Explicit preparation is required before a read-only preview can continue."""
+
+
+class AccessRequired(RuntimeError):
+    """Waiting longer for boot will not fix refused root or read-only storage."""
 
 
 class Device:
@@ -128,11 +131,11 @@ class Device:
         try:
             uid = self._shell("id -u", True)
         except RuntimeError as exc:
-            raise RuntimeError("Cannot verify root access. Check the root prompt on this instance.") from exc
+            raise AccessRequired("Cannot verify root access. Check the root prompt on this instance.") from exc
         if uid != "0":
-            raise RuntimeError("Verified Android root access is required.")
+            raise AccessRequired("Verified Android root access is required.")
         if self._shell("test -w /data && echo writable || echo locked", True) != "writable":
-            raise RuntimeError("Android app storage is read-only.")
+            raise AccessRequired("Android app storage is read-only.")
         self.sdk, self.boot = int(sdk), boot
         return hashlib.sha256(f"{self.owner}:{self.serial}:{sdk}:{boot}".encode()).hexdigest()
 
@@ -140,18 +143,18 @@ class Device:
         if not self.boot or not path.is_absolute() or not path.is_file() or path.is_symlink():
             raise RuntimeError("Verify the device and launcher file before installing.")
         self.root("true")
-        # No -r, -d, grant-all or permission overrides. An existing app must survive.
-        result = self._run(["install", os.fspath(path)], timeout=180)
+        # Android can default to replacement and installation for all users.
+        # Fail closed if this Android version cannot honor the explicit scope.
+        result = self._run(["install", "-R", "--user", "0", os.fspath(path)], timeout=180)
         if "Success" not in result.splitlines():
             raise RuntimeError("Android did not accept the launcher installation.")
 
     def uninstall_new(self, package: str) -> str:
         """Rollback only. The Home manager also verifies the new APK digest and user scope."""
-        if (not PACKAGE_ID.fullmatch(package) or package in CATALOG
-                or package.startswith(("android.", "com.android.", "com.google."))):
+        if not PACKAGE_ID.fullmatch(package) or protected_package(package):
             raise ValueError("Cannot remove a protected or invalid package.")
         self.root("true")
-        return self._run(["uninstall", package], timeout=180)
+        return self._run(["uninstall", "--user", "0", package], timeout=180)
 
     def power_off(self) -> None:
         # A real shutdown usually drops the transport before a completion line.

@@ -28,6 +28,7 @@ class FakeDevice:
         self.default = default
         self.foreground = default
         self.users = users
+        self.retained = set()
         self.choices = list(choices)
         self.installed = {
             package: {"path": f"/system/app/{package}/base.apk",
@@ -53,6 +54,9 @@ class FakeDevice:
             return "\n".join(self._component(package) for package in self.handlers)
         if "resolve-activity" in command:
             return self._component(self.default)
+        if command.startswith("pm list packages -u --user 0 "):
+            package = command.rsplit(" ", 1)[-1]
+            return f"package:{package}" if package in self.retained or package in self.installed else ""
         if command.startswith("pm list packages --user 0 "):
             package = command.rsplit(" ", 1)[-1]
             return f"package:{package}" if package in self.installed else ""
@@ -248,9 +252,27 @@ def test_wrong_installed_digest_blocks_home_settings_and_keeps_original(
     assert "am start -a android.settings.HOME_SETTINGS" not in device.calls
 
 
+def test_install_blocks_retained_package_and_secondary_user_drift(tmp_path, monkeypatch):
+    device = FakeDevice()
+    path = tmp_path / "home.apk"
+    path.write_bytes(b"fixture")
+    info = apk.Apk(LOCAL, "15", 23, hashlib.sha256(b"fixture").hexdigest(), SIGNER)
+    monkeypatch.setattr(apk, "inspect_apk", lambda *args: info)
+    home = launcher.HomeManager(device, RELEASE)
+    device.retained.add(LOCAL)
+    with pytest.raises(RuntimeError, match="retains"):
+        home.plan((OLD,), str(path))
+    device.retained.clear()
+    step = home.plan((OLD,), str(path))
+    device.users = (0, 10)
+    with pytest.raises(RuntimeError, match="only Android user 0"):
+        home.apply(step, str(path))
+    assert LOCAL not in device.installed and device.default == OLD
+
+
 def test_recovery_leaves_new_bytes_when_other_android_users_make_removal_ambiguous(
         tmp_path, monkeypatch):
-    device = FakeDevice(users=(0, 10))
+    device = FakeDevice()
     path = tmp_path / "local launcher.apk"
     content = b"reviewed launcher fixture"
     path.write_bytes(content)
@@ -264,6 +286,7 @@ def test_recovery_leaves_new_bytes_when_other_android_users_make_removal_ambiguo
     with pytest.raises(RuntimeError, match="did not confirm"):
         launcher.HomeManager(device, RELEASE).apply(step, str(path))
 
+    device.users = (0, 10)
     with pytest.raises(RuntimeError, match="Other Android users"):
         launcher.HomeManager(device, RELEASE).restore(step)
     assert device.default == OLD

@@ -97,17 +97,18 @@ def test_install_never_replaces_a_package_or_grants_permissions(monkeypatch, tmp
     apk = tmp_path / "example launcher.apk"
     apk.write_bytes(b"fixture")
     client.install(apk)
-    assert calls[-1][7:] == ["install", str(apk)]
+    assert calls[-1][7:] == ["install", "-R", "--user", "0", str(apk)]
 
 
 def test_rollback_never_uninstalls_a_protected_package_or_uses_changed_player(monkeypatch, tmp_path):
     client, state, calls = _fixture(monkeypatch, tmp_path)
     client.probe()
-    for value in ("-k", "com.android.settings", "com.bluestacks.home", "com.google.android.gms"):
+    for value in ("-k", "com.android.settings", "com.bluestacks.home", "com.google.android.gms",
+                  "com.bluestacks.services", "gg.now.core"):
         with pytest.raises(ValueError, match="protected"):
             client.uninstall_new(value)
     client.uninstall_new("org.example.home")
-    assert calls[-1][7:] == ["uninstall", "org.example.home"]
+    assert calls[-1][7:] == ["uninstall", "--user", "0", "org.example.home"]
     state["owner"] = "new-player"
     with pytest.raises(RuntimeError, match="changed"):
         client.uninstall_new("org.example.home")

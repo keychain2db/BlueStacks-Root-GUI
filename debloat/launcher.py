@@ -7,6 +7,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from constants import DEBLOAT_HOME_TIMEOUT_S
+
 from . import apk
 from .journal import Step
 from .model import CATALOG
@@ -14,7 +16,7 @@ from .model import CATALOG
 _HOME_ACTION = "android.intent.action.MAIN"
 _HOME_CATEGORY = "android.intent.category.HOME"
 _HOME_SETTINGS = "android.settings.HOME_SETTINGS"
-_CONSENT_TIMEOUT = 120
+_CONSENT_TIMEOUT = DEBLOAT_HOME_TIMEOUT_S
 _QUALIFIED_KISS: set[tuple[str, int, tuple[str, ...], str]] = set()
 _INSTALLED_BY_US: set[tuple[str, str, str, str]] = set()
 _RELEASE = re.compile(r"(?:Windows|Air) [0-9]+(?:\.[0-9]+){1,3}\Z")
@@ -133,6 +135,16 @@ class HomeManager:
     def _installed(self, package: str) -> bool:
         return bool(self._paths(package))
 
+    def _require_new_package(self, package: str) -> None:
+        if self._users() != (0,):
+            raise RuntimeError("Installing a launcher requires an instance with only Android user 0.")
+        if self._installed(package):
+            raise RuntimeError("This launcher is already installed. It will be preserved.")
+        # Include uninstalled-for-user records and retained data. Installing a
+        # package with the same ID could revive a different, unreviewed identity.
+        if self._shell(f"pm list packages -u --user 0 {package}").strip():
+            raise RuntimeError("Android retains a package record for this launcher. Choose another Home app.")
+
     def _installed_digest(self, package: str) -> str:
         paths = self._paths(package)
         if len(paths) != 1 or not paths[0].endswith("/base.apk"):
@@ -207,14 +219,12 @@ class HomeManager:
             path = Path(local_apk)
             info = apk.inspect_apk(path, observed["sdk"], observed["abis"])
             replacement = info.package
-            if self._installed(replacement):
-                raise RuntimeError("The reviewed launcher package is already installed; it will not be replaced.")
+            self._require_new_package(replacement)
             source = "local"
         elif self._qualified(observed["sdk"], observed["abis"]):
             info = apk.KISS
             replacement = info.package
-            if self._installed(replacement):
-                raise RuntimeError("KISS is already installed but is not an enabled Home app.")
+            self._require_new_package(replacement)
             source = "kiss"
         else:
             raise RuntimeError(
@@ -247,8 +257,9 @@ class HomeManager:
         else:
             origin = "reviewed local APK" if source == "local" else "qualified F-Droid KISS APK"
             detail = (
-                f"Install {origin}: {info.package} {info.version}; signer SHA-256 "
-                f"{info.signer}; APK SHA-256 {info.digest}. Select it in Android Home Settings. "
+                f"Install {info.package} {info.version} from the {origin}.\n"
+                f"Signer SHA-256 {info.signer}\nAPK SHA-256 {info.digest}\n"
+                "Select it in Android Home Settings. "
                 "Recovery may require guest confirmation again."
             )
         return Step.create("home", replacement, state, detail)
@@ -373,8 +384,7 @@ class HomeManager:
                 raise RuntimeError("The local launcher changed. Review it again.")
             with apk.verified_copy(path, state["digest"]) as staged:
                 self._same_preview(state)
-                if self._installed(package):
-                    raise RuntimeError("The reviewed launcher package is already installed; it will not be replaced.")
+                self._require_new_package(package)
                 self.device.install(staged)
         else:
             key = self._qualification_key(observed["sdk"], observed["abis"])
@@ -388,8 +398,7 @@ class HomeManager:
                     raise RuntimeError("The downloaded KISS launcher does not match the pinned release.")
                 with apk.verified_copy(path, state["digest"]) as staged:
                     self._same_preview(state)
-                    if self._installed(package):
-                        raise RuntimeError("KISS is already installed; it will not be replaced.")
+                    self._require_new_package(package)
                     self.device.install(staged)
 
         if source in ("local", "kiss"):
